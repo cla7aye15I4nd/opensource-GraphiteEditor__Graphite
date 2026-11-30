@@ -7,6 +7,7 @@ use crate::effect_kernels::{BlurKernel, MAX_DIRECT_BOX_RADIUS, NEGLIGIBLE_LENGTH
 use crate::generators::pattern_sampler;
 use crate::layer_blending::blend_layer;
 use crate::masks::{feather_strength, mask_strength, masked, masked_box_blur_luminances, masked_radius_blur, masked_radius_blur_codes, variable_box_blur};
+use crate::resample_kernels::{MotionBlurShear, motion_blurred, radial_blurred};
 use crate::value_effects::{adjustments, evaluate_gradient_effects, filled_color};
 use core_types::FallibleVec2Operations;
 use core_types::blending::BlendMode;
@@ -25,6 +26,7 @@ use graphic_types::effects::{
 use graphic_types::filters::sharpens_coverage;
 use graphic_types::generator::GeneratorPattern;
 use graphic_types::masks::masked_radius_blur_levels;
+use graphic_types::resampling::RadialBlur;
 use raster_types::parallel_rows::fill_rows;
 use raster_types::{CPU, Image, Raster};
 use std::collections::HashMap;
@@ -140,10 +142,10 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 	}
 
 	// A margin around the image to hold the blur and shadows cast past its edges and the colors filters read past them, cut short evenly for an image that would grow too large
-	let reach_in_pixels: DVec2 = (rows[leading..].iter())
-		.map(|(operation, effect_to_pixels, _)| operation.required_reach() * spans_along_axes(*effect_to_pixels))
-		.sum();
-	let mut margin = reach_in_pixels.ceil();
+	// Measured along the image's pixels, in which it spans its own size from its corner at the content's origin, as a radial blur's reach depends on where it lies
+	let content_to_image_pixels = DAffine2::from_mat2(document_to_image_pixels * transform.matrix2);
+	let remaining = effects.after(leading);
+	let mut margin = (remaining.reach_around(content_to_image_pixels, [DVec2::ZERO, size], 0.) + remaining.read_beyond_painted(content_to_image_pixels)).ceil();
 	// A feather needs the pixels past the image's edges, which are absent, to find those edges
 	if rows.iter().any(|(operation, ..)| matches!(operation, EffectOperation::Feather { distance } if *distance > 0.)) {
 		margin = margin.max(DVec2::ONE);
@@ -330,23 +332,13 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				invert,
 				ref contour,
 			} => {
-				// The difference between the silhouette cast both ways along the offset, softened by the size
+				// For PSD interop, the difference between the silhouette cast both ways, each softened and reshaped first
 				let offset = effect_to_pixels * shadow_offset(angle, distance);
 				let silhouette = full.map(|[_, _, _, alpha]| alpha);
-				let cast_toward = |offset: DVec2| {
-					cast(
-						silhouette.clone().shifted(offset.x, offset.y),
-						size,
-						0.,
-						GlowTechnique::Softer,
-						100.,
-						&TransferCurve::default(),
-						pixels_per_length,
-					)
-				};
+				let cast_toward = |offset: DVec2| cast(silhouette.clone().shifted(offset.x, offset.y), size, 0., GlowTechnique::Softer, 100., contour, pixels_per_length);
 				let difference = cast_toward(offset).zip(&cast_toward(-offset), |forward, backward| (forward - backward).abs());
 
-				let strength = shaped(if invert { difference.map(|difference| 1. - difference) } else { difference }, 100., contour);
+				let strength = if invert { difference.map(|difference| 1. - difference) } else { difference };
 				place_within(&mut pieces, piece(0), &mut full, &mut filled, tinted(&strength, color), blend_mode);
 			}
 			EffectOperation::Outline {
@@ -541,6 +533,31 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				full = masked(&full, &strength);
 				filled = filled.map(|filled| masked(&filled, &strength));
 			}
+			EffectOperation::MotionBlur { angle, distance, gamma } => {
+				// Anchored at the content's origin, the image's corner past the margin, so the shear moves with it
+				let anchor = DVec2::new(margin_x as f64, margin_y as f64);
+				let Some(shear) = MotionBlurShear::new(angle, distance, effect_to_pixels, anchor) else {
+					continue;
+				};
+
+				merge_beneath(&mut full, &mut filled, &mut beneath);
+				full = in_light(full, !gamma, |plane| motion_blurred(&plane, &shear));
+				filled = filled.map(|filled| in_light(filled, !gamma, |plane| motion_blurred(&plane, &shear)));
+			}
+			EffectOperation::RadialBlur { method, amount, center, gamma } => {
+				if !effect_to_pixels.determinant().is_normal() {
+					continue;
+				}
+
+				// The effect space's origin is the content's, at the image's corner past the margin
+				let effect_to_plane = DAffine2::from_translation(DVec2::new(margin_x as f64, margin_y as f64)) * DAffine2::from_mat2(effect_to_pixels);
+				let blur = RadialBlur::new(method, amount, center);
+				let pixels_per_length = effect_to_pixels.determinant().abs().sqrt();
+
+				merge_beneath(&mut full, &mut filled, &mut beneath);
+				full = in_light(full, !gamma, |plane| radial_blurred(&plane, &blur, effect_to_plane, pixels_per_length));
+				filled = filled.map(|filled| in_light(filled, !gamma, |plane| radial_blurred(&plane, &blur, effect_to_plane, pixels_per_length)));
+			}
 			EffectOperation::Adjustment(ref adjustment) => {
 				merge_beneath(&mut full, &mut filled, &mut beneath);
 				full = adjust(&full, adjustment);
@@ -651,9 +668,14 @@ pub(crate) fn transferred(transfer: fn(f32) -> f32) -> impl Fn([f32; 4]) -> [f32
 
 /// Blurs premultiplied gamma-encoded pixels by a kernel along each axis, in linear light if `linear`.
 pub(crate) fn blur(plane: Plane<[f32; 4]>, (horizontal, vertical): (BlurKernel, BlurKernel), linear: bool) -> Plane<[f32; 4]> {
+	in_light(plane, linear, |plane| plane.blurred(horizontal, vertical))
+}
+
+/// Runs `operation` on premultiplied gamma-encoded pixels, in linear light if `linear`.
+fn in_light(plane: Plane<[f32; 4]>, linear: bool, operation: impl FnOnce(Plane<[f32; 4]>) -> Plane<[f32; 4]>) -> Plane<[f32; 4]> {
 	match linear {
-		true => plane.map(transferred(srgb_to_linear)).blurred(horizontal, vertical).map(transferred(linear_to_srgb)),
-		false => plane.blurred(horizontal, vertical),
+		true => operation(plane.map(transferred(srgb_to_linear))).map(transferred(linear_to_srgb)),
+		false => operation(plane),
 	}
 }
 
@@ -1358,6 +1380,89 @@ mod tests {
 	}
 
 	#[test]
+	fn resampling_effects_scale_and_turn_with_the_content_after_them() {
+		let motion = EffectOperation::MotionBlur {
+			angle: 30.,
+			distance: 7.,
+			gamma: false,
+		};
+		let spin = EffectOperation::RadialBlur {
+			method: graphic_types::RadialBlurMethod::Spin,
+			amount: 20.,
+			center: DVec2::new(14.4, 10.8),
+			gamma: false,
+		};
+
+		// A white square in the middle of a black image, with the blur stamped before a later transform places it
+		let placement = DAffine2::from_translation(DVec2::new(3.3, -7.6)) * DAffine2::from_scale(DVec2::splat(24.));
+		let evaluated = |operation: &EffectOperation, later: DAffine2| {
+			let inside = |index: usize| (8..16).contains(&(index % 24)) && (8..16).contains(&(index / 24));
+			let data = (0..24 * 24).map(|index| if inside(index) { Color::WHITE } else { Color::BLACK }).collect();
+			let mut item = Item::new_from_element(Raster::new_cpu(Image { width: 24, height: 24, data })).with_attribute(ATTR_TRANSFORM, placement);
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(operation));
+			item.set_attribute(ATTR_TRANSFORM, later * placement);
+			evaluate_raster_effects(item).element().data.clone()
+		};
+
+		// Each of the image's pixels blurs alike however the later transform scales and turns it
+		for operation in [motion, spin] {
+			let still = evaluated(&operation, DAffine2::IDENTITY);
+			for later in [DAffine2::from_scale(DVec2::splat(3.)), DAffine2::from_angle(0.7)] {
+				let placed = evaluated(&operation, later);
+				let channels = |color: &Color| color.to_gamma_srgb_channels();
+				let difference = (still.iter().zip(&placed))
+					.flat_map(|(still, placed)| (0..4).map(move |channel| (channels(still)[channel] - channels(placed)[channel]).abs()))
+					.fold(0., f32::max);
+				assert!(placed.len() == still.len() && difference < 1e-3, "{operation:?} differs by {difference} under {later:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn radial_blurs_center_where_the_content_places_its_origin() {
+		// A black image 24 pixels square with a white pixel 5 right and 5 down from its corner, the content's origin, spun about that pixel's middle
+		let spin = EffectOperation::RadialBlur {
+			method: graphic_types::RadialBlurMethod::Spin,
+			amount: 90.,
+			center: DVec2::splat(5.5),
+			gamma: false,
+		};
+		let evaluated = |stamped_at: DAffine2, placed_at: DAffine2| {
+			let data = (0..24 * 24).map(|index| if index == 5 * 24 + 5 { Color::WHITE } else { Color::BLACK }).collect();
+			let mut item = Item::new_from_element(Raster::new_cpu(Image { width: 24, height: 24, data })).with_attribute(ATTR_TRANSFORM, stamped_at);
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&spin));
+			item.set_attribute(ATTR_TRANSFORM, placed_at);
+			evaluate_raster_effects(item)
+		};
+
+		// The pixel of the blurred image, grown by its margin, at a point in the document
+		let pixel_at = |item: &Item<Raster<CPU>>, point: DVec2| {
+			let raster = item.element();
+			let placement: DAffine2 = item.attribute_cloned_or_default(ATTR_TRANSFORM);
+			let pixel = (DAffine2::from_scale(DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse()).transform_point2(point);
+			raster.data[pixel.y as usize * raster.width as usize + pixel.x as usize]
+		};
+
+		// The spin leaves the pixel at its center as it is and smears a little of it into its neighbors
+		let placement = DAffine2::from_scale(DVec2::splat(24.));
+		let still = evaluated(placement, placement);
+		let [red, green, blue, alpha] = pixel_at(&still, DVec2::splat(5.5)).to_gamma_srgb_channels();
+		assert!(
+			[red, green, blue, alpha].iter().all(|channel| (channel - 1.).abs() < 1e-4),
+			"the center's pixel holds {red}, {green}, {blue}, {alpha}"
+		);
+		let neighbor = pixel_at(&still, DVec2::new(6.5, 5.5)).to_gamma_srgb_channels();
+		assert!(neighbor[0] > 0.01 && neighbor[0] < 0.5, "the pixel beside the center holds {neighbor:?}");
+
+		// Moved after the spin is stamped, the center moves along with the content's origin, as it does when stamped after the move
+		let moved = DAffine2::from_translation(DVec2::new(37.5, -12.25)) * placement;
+		for stamped_at in [placement, moved] {
+			let blurred = evaluated(stamped_at, moved);
+			assert!(blurred.element().data == still.element().data, "stamped at {stamped_at}, the moved image blurs differently");
+		}
+	}
+
+	#[test]
 	fn contour_gradient_outlines_measure_their_span_in_document_units() {
 		use core_types::list::ATTR_GRADIENT_SPACE;
 		use vector_types::gradient::{GradientSpace, GradientStop};
@@ -1442,6 +1547,53 @@ mod tests {
 		let margin = (width - 8) / 2;
 		assert!(pixel(margin, margin + 4).r() < 0.01, "the content's edge is shaded");
 		assert!(pixel(margin + 4, margin + 4).r() > 0.99, "the content's middle is not");
+	}
+
+	#[test]
+	fn satins_reshape_each_cast_by_the_contour_before_comparing_them() {
+		use graphic_types::{Effect, stamp_effect};
+
+		// Columns of white content at these alphas, unsoftened, so the casts a pixel to each side of the opaque columns 1, 3, 4, 5, and 7
+		// take the alphas 0.25 and 0.5, 0.5 and 1, 1 and 1, 1 and 0, and 0 and 0.25
+		let alphas = [0.25, 1., 0.5, 1., 1., 1., 0., 1., 0.25];
+		let opaque_columns = [1, 3, 4, 5, 7];
+		let (width, height) = (alphas.len() as u32, 3);
+		let data: Vec<Color> = (0..width * height).map(|index| Color::WHITE.with_alpha(alphas[(index % width) as usize])).collect();
+
+		// An arch from nothing up to full at the middle and back, 3x - 4x³ over its first half, which takes 0.25 to 0.6875 and both 0 and 1 to 0
+		let arch = TransferCurve::new(vec![DVec2::ZERO, DVec2::new(0.5, 1.), DVec2::X]);
+
+		// The strengths |C(A) - C(B)| of each column's reshaped casts, and 1 minus them with Invert
+		for (invert, strengths) in [(false, [0.3125, 1., 0., 0., 0.6875]), (true, [0.6875, 0., 1., 1., 0.3125])] {
+			let satin = EffectOperation::Satin {
+				color: Color::BLACK,
+				blend_mode: BlendMode::Normal,
+				angle: 0.,
+				distance: 1.,
+				size: 0.,
+				invert,
+				contour: arch.clone(),
+			};
+			let raster = Raster::new_cpu(Image { width, height, data: data.clone() });
+			let mut item = Item::new_from_element(raster).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(width as f64, height as f64)));
+			stamp_effect(&mut item, Effect::new(&satin));
+
+			let evaluated = evaluate_raster_effects(item);
+			let placement: DAffine2 = evaluated.attribute_cloned_or_default(ATTR_TRANSFORM);
+			let raster = evaluated.element();
+			let document_to_pixels = DAffine2::from_scale(DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse();
+
+			// Black shading over opaque white leaves 1 minus its strength
+			for (column, expected) in opaque_columns.into_iter().zip(strengths) {
+				let point = document_to_pixels.transform_point2(DVec2::new(column as f64 + 0.5, 1.5)).floor();
+				let [red, _, _, alpha] = raster.data[point.y as usize * raster.width as usize + point.x as usize].to_gamma_srgb_channels();
+				let strength = 1. - red;
+				assert!(
+					(strength - expected).abs() < 1e-4 && alpha > 0.9999,
+					"with invert {invert}, column {column} is shaded at {strength} with alpha {alpha}, rather than at {expected}"
+				);
+			}
+		}
 	}
 
 	#[test]
