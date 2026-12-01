@@ -20,7 +20,7 @@ use graphene_std::vector::style::RenderMode;
 use graphene_std::{Context, NodeError, Poll};
 use interpreted_executor::dynamic_executor::{DynamicExecutor, OutputHandle, ResolvedDocumentNodeTypesDelta};
 use interpreted_executor::layer_paths::write_layer_paths;
-use interpreted_executor::util::wrap_network_in_scope;
+use interpreted_executor::util::wrap_network_with_render_node_in_scope;
 use observer::Observer;
 pub use observer::{InspectResult, InspectedContext, Observation, ObservedConnector, ObservedValue};
 use std::sync::Arc;
@@ -94,7 +94,7 @@ enum ViewportArtwork {
 }
 
 /// Messages passed from the editor thread to the node runtime thread.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub enum GraphRuntimeRequest {
 	GraphUpdate(GraphUpdate),
 	ExecutionRequest(ExecutionRequest),
@@ -114,7 +114,7 @@ pub enum GraphRuntimeRequest {
 	RenderOverlays(OverlayContext),
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub struct GraphUpdate {
 	pub(super) network: NodeNetwork,
 	pub(super) resources: ResourceRegistry,
@@ -302,7 +302,7 @@ impl NodeRuntime {
 			}
 
 			if let Some(viewport) = viewport {
-				texture = self.run_viewport(viewport).await;
+				self.run_viewport(viewport).await;
 			}
 
 			// Overlays that changed without new artwork are drawn over the artwork already shown
@@ -315,63 +315,27 @@ impl NodeRuntime {
 		texture
 	}
 
-	async fn run_viewport(&mut self, request: ExecutionRequest) -> Option<Texture> {
+	async fn run_viewport(&mut self, request: ExecutionRequest) {
 		self.thumbnails.set_scale(request.render_config.scale);
 
-		let mut result = self.evaluate(request)?;
+		let Some(mut result) = self.evaluate(request) else { return };
 		let observations = self.observer.evaluate(&self.executor, self.old_graph.as_ref());
 
-		#[cfg(all(target_family = "wasm", feature = "wasm"))]
-		let resolution = request.render_config.viewport.resolution.as_dvec2() / request.render_config.scale;
-
-		let texture = if let Some(RenderOutput { data, metadata }) = result.render_output()
-			&& let RenderOutputType::Texture(texture) = data
-		{
-			self.viewport_artwork = Some(ViewportArtwork::Texture(texture.clone()));
-			let path_contents = path_contents(&observations);
-			self.rendered_layers = RenderedLayers::new(metadata, &path_contents, self.old_graph.as_ref());
-			self.overlays_stale = true;
-			let frame = self.composite_viewport_frame();
-
-			#[cfg(all(target_family = "wasm", feature = "wasm"))]
-			{
-				*data = RenderOutputType::CanvasFrame {
-					canvas_id: self.wasm_canvas_cache.id(),
-					resolution,
-				};
+		if let Some(RenderOutput { data, metadata }) = result.render_output() {
+			let content = match data {
+				RenderOutputType::Texture(texture) => Some(ViewportArtwork::Texture(texture.clone())),
+				RenderOutputType::Svg { .. } if request.render_config.export_format == ExportFormat::Raster => Some(ViewportArtwork::Svg),
+				_ => None,
+			};
+			if content.is_some() {
+				self.viewport_artwork = content;
+				let path_contents = path_contents(&observations);
+				self.rendered_layers = RenderedLayers::new(metadata, &path_contents, self.old_graph.as_ref());
+				self.overlays_stale = true;
 			}
+		}
 
-			frame
-		} else if request.render_config.export_format == ExportFormat::Raster
-			&& let Some(RenderOutput {
-				data: RenderOutputType::Svg { .. },
-				metadata,
-			}) = result.render_output()
-		{
-			// The viewport was rendered as SVG in place of the requested raster, so the frontend draws it beneath the overlays
-			self.viewport_artwork = Some(ViewportArtwork::Svg);
-			let path_contents = path_contents(&observations);
-			self.rendered_layers = RenderedLayers::new(metadata, &path_contents, self.old_graph.as_ref());
-			self.overlays_stale = true;
-			let frame = self.composite_viewport_frame();
-
-			#[cfg(all(target_family = "wasm", feature = "wasm"))]
-			if let Some(RenderOutput {
-				data: RenderOutputType::Svg { svg, .. },
-				..
-			}) = result.render_output()
-			{
-				let end = svg.rfind("</svg>").unwrap_or(svg.len());
-				svg.insert_str(end, &viewport_canvas_placeholder(self.wasm_canvas_cache.id(), resolution));
-			}
-
-			frame
-		} else {
-			None
-		};
-
-		self.respond(request.execution_id, result, observations).await;
-		texture
+		self.respond(request, result, observations).await;
 	}
 
 	/// Draws the latest overlays over the viewport's artwork, or alone above SVG artwork, presenting the frame on web.
@@ -431,7 +395,7 @@ impl NodeRuntime {
 			*data = RenderOutputType::Buffer { data: buffer, width, height };
 		}
 		let observations = self.observer.evaluate(&self.executor, self.old_graph.as_ref());
-		self.respond(request.execution_id, result, observations).await;
+		self.respond(request, result, observations).await;
 	}
 
 	async fn run_eyedropper(&mut self, mut request: ExecutionRequest) {
@@ -465,7 +429,7 @@ impl NodeRuntime {
 		}
 
 		let context = render_config.into_context_with_generations(self.async_runtime().snapshot());
-		let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.executor.tree().eval_tagged_value(self.output.node(), &context))) {
+		let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.executor.execute(&self.output, context))) {
 			Ok(Ok(Poll::Pending)) => ExecutionResult::Pending,
 			Ok(Ok(Poll::Partial(_))) if render_config.for_export => ExecutionResult::Pending,
 			Ok(Ok(Poll::Partial(value))) => ExecutionResult::Partial(value),
@@ -475,7 +439,7 @@ impl NodeRuntime {
 				ExecutionResult::Fallback(value, self.resolve_errors(&error))
 			}
 			Ok(Ok(Poll::Error(error))) => ExecutionResult::Error(self.resolve_errors(&error)),
-			Ok(Err(error)) => ExecutionResult::Error(EvaluationErrors(Box::new([(Arc::clone(NodeError::new(error).error()), NodeErrorTrace::default())]))),
+			Ok(Err(error)) => ExecutionResult::Error(EvaluationErrors(Box::new([(Arc::clone(NodeError::new(error.to_string()).error()), NodeErrorTrace::default())]))),
 			Err(payload) => {
 				let response = ExecutionResponse {
 					execution_id,
@@ -483,6 +447,8 @@ impl NodeRuntime {
 					responses: VecDeque::new(),
 					dropped_thumbnails: Vec::new(),
 					observations: HashMap::new(),
+					#[cfg(all(target_family = "wasm", feature = "wasm"))]
+					viewport_canvas_info: None,
 				};
 				self.sender.send(NodeGraphUpdate::ExecutionResponse(Box::new(response))).expect("Failed to send response");
 				return None;
@@ -491,18 +457,37 @@ impl NodeRuntime {
 		Some(result)
 	}
 
-	async fn respond(&mut self, execution_id: u64, result: ExecutionResult, observations: HashMap<ObservationKey, InspectResult>) {
+	async fn respond(&mut self, request: ExecutionRequest, result: ExecutionResult, observations: HashMap<ObservationKey, InspectResult>) {
 		let mut responses = VecDeque::new();
 
 		// While the graph fails to compile, thumbnails stay stale to render once it compiles, not from the last network that did
 		let dropped_thumbnails = if self.compile_failed { Vec::new() } else { self.update_thumbnails(&mut responses).await };
 
+		#[cfg(all(target_family = "wasm", feature = "wasm"))]
+		let mut result = result;
+		#[cfg(all(target_family = "wasm", feature = "wasm"))]
+		let viewport_canvas_info = (!request.render_config.for_export
+			&& match result.render_output() {
+				Some(RenderOutput { data, .. }) => match data {
+					RenderOutputType::Texture(_) => true,
+					RenderOutputType::Svg { .. } => request.render_config.export_format == ExportFormat::Raster,
+					RenderOutputType::Buffer { .. } => false,
+				},
+				None => false,
+			})
+		.then(|| ViewportCanvasInfo {
+			id: self.wasm_canvas_cache.id(),
+			resolution: request.render_config.viewport.resolution.as_dvec2() / request.render_config.scale,
+		});
+
 		let response = ExecutionResponse {
-			execution_id,
+			execution_id: request.execution_id,
 			result,
 			responses,
 			dropped_thumbnails,
 			observations,
+			#[cfg(all(target_family = "wasm", feature = "wasm"))]
+			viewport_canvas_info,
 		};
 		self.sender.send(NodeGraphUpdate::ExecutionResponse(Box::new(response))).expect("Failed to send response");
 	}
@@ -522,7 +507,7 @@ impl NodeRuntime {
 	}
 
 	fn update_network(&mut self, graph: NodeNetwork) -> Result<ResolvedDocumentNodeTypesDelta, (ResolvedDocumentNodeTypesDelta, String)> {
-		let mut scoped_network = wrap_network_in_scope(graph, self.editor_api.clone(), self.async_runtime().handle());
+		let mut scoped_network = wrap_network_with_render_node_in_scope(graph, self.editor_api.clone(), self.async_runtime().handle());
 
 		if let Err(e) = self.preprocessor.preprocess(&mut scoped_network, &|resource_id| self.resources.hash(&resource_id)) {
 			return Err((ResolvedDocumentNodeTypesDelta::default(), e.to_string()));
@@ -586,7 +571,7 @@ impl NodeRuntime {
 }
 
 impl ExecutionResult {
-	fn render_output(&mut self) -> Option<&mut RenderOutput> {
+	pub(super) fn render_output(&mut self) -> Option<&mut RenderOutput> {
 		let (Self::Value(value) | Self::Partial(value) | Self::Fallback(value, _)) = self else {
 			return None;
 		};
