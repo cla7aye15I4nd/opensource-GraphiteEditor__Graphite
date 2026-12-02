@@ -548,6 +548,8 @@ tagged_value! {
 	BevelTechnique(graphic_types::BevelTechnique),
 	NoiseDistribution(graphic_types::NoiseDistribution),
 	RadialBlurMethod(graphic_types::RadialBlurMethod),
+	WaveType(graphic_types::WaveType),
+	DisplaceMode(graphic_types::DisplaceMode),
 	GridType(vector::misc::GridType),
 	GridTopology(vector::misc::GridTopology),
 	ArcType(vector::misc::ArcType),
@@ -682,18 +684,24 @@ impl TaggedValue {
 			None
 		}
 
-		// The Inspector's X, Y, W, H (e.g. "0., 0., 1000., 1000."), rendered at 100% resolution
-		fn to_footprint(input: &str) -> Option<Footprint> {
+		// The Inspector's X, Y, W, H (e.g. "0., 0., 1000., 1000."), as a transform's translation and scale
+		fn to_daffine2(input: &str) -> Option<DAffine2> {
 			let values: Option<Vec<f64>> = input.split(',').map(to_number).collect();
 			let Some(&[x, y, width, height]) = values.as_deref() else {
-				log::error!("Invalid Footprint default, which needs X, Y, W, H: {input}");
+				log::error!("Invalid default, which needs X, Y, W, H: {input}");
 				return None;
 			};
-			let size = DVec2::new(width, height);
+
+			Some(DAffine2::from_scale_angle_translation(DVec2::new(width, height), 0., DVec2::new(x, y)))
+		}
+
+		// The Inspector's X, Y, W, H, rendered at 100% resolution
+		fn to_footprint(input: &str) -> Option<Footprint> {
+			let transform = to_daffine2(input)?;
 
 			Some(Footprint {
-				transform: DAffine2::from_scale_angle_translation(size, 0., DVec2::new(x, y)),
-				resolution: size.as_uvec2(),
+				transform,
+				resolution: transform.matrix2.diagonal().as_uvec2(),
 				..Default::default()
 			})
 		}
@@ -715,6 +723,22 @@ impl TaggedValue {
 
 			log::error!("Invalid StrokeAlign default type: {input}");
 			None
+		}
+
+		fn to_gradient_spread(input: &str) -> Option<vector::style::GradientSpread> {
+			use vector::style::GradientSpread;
+
+			let Some(("GradientSpread", variant)) = input.split_once("::").map(|(first, second)| (first.trim(), second.trim())) else {
+				log::error!("Invalid GradientSpread default type: {input}");
+				return None;
+			};
+			let spread = [GradientSpread::Pad, GradientSpread::Reflect, GradientSpread::Repeat, GradientSpread::Clear]
+				.into_iter()
+				.find(|spread| format!("{spread:?}") == variant);
+			if spread.is_none() {
+				log::error!("Invalid GradientSpread default type variant: {input}");
+			}
+			spread
 		}
 
 		fn to_blend_mode(input: &str) -> Option<core_types::blending::BlendMode> {
@@ -750,6 +774,7 @@ impl TaggedValue {
 					() if ty == TypeId::of::<f64>() => to_number(string).map(TaggedValue::Number)?,
 					() if ty == TypeId::of::<i64>() => to_number(string).map(TaggedValue::Integer)?,
 					() if ty == TypeId::of::<DVec2>() => to_dvec2(string).map(TaggedValue::DVec2)?,
+					() if ty == TypeId::of::<DAffine2>() => to_daffine2(string).map(TaggedValue::DAffine2)?,
 					() if ty == TypeId::of::<bool>() => FromStr::from_str(string).map(TaggedValue::Bool).ok()?,
 					() if ty == TypeId::of::<Color>() => to_color(string).map(TaggedValue::Color)?,
 					// The Fill/Stroke paint wires carry `Graphic` or `Gradient` elements, so a paint default parses through the element recursion as a color or gradient literal
@@ -759,6 +784,7 @@ impl TaggedValue {
 					() if ty == TypeId::of::<Footprint>() => to_footprint(string).map(TaggedValue::Footprint)?,
 					() if ty == TypeId::of::<vector::style::StrokeAlign>() => to_stroke_align(string).map(TaggedValue::StrokeAlign)?,
 					() if ty == TypeId::of::<core_types::blending::BlendMode>() => to_blend_mode(string).map(TaggedValue::BlendMode)?,
+					() if ty == TypeId::of::<vector::style::GradientSpread>() => to_gradient_spread(string).map(TaggedValue::GradientSpread)?,
 					() if ty == TypeId::of::<DashPattern>() => TaggedValue::DashPattern(core_types::misc::parse_f64_list(string)),
 					() if ty == TypeId::of::<BoxCorners>() => TaggedValue::BoxCorners(core_types::misc::parse_f64_list(string)),
 					_ => {
@@ -1123,6 +1149,13 @@ mod number_default_parsing {
 			Some(TaggedValue::Footprint(expected))
 		);
 		assert_eq!(TaggedValue::from_primitive_string("1., 2., 3.", &item!(Footprint)), None);
+	}
+
+	#[test]
+	fn transform_defaults_parse_as_x_y_width_height() {
+		let expected = DAffine2::from_scale_angle_translation(DVec2::new(500., 400.), 0., DVec2::new(250., -20.));
+		assert_eq!(TaggedValue::from_primitive_string("250., - 20., 500., 400.", &item!(DAffine2)), Some(TaggedValue::DAffine2(expected)));
+		assert_eq!(TaggedValue::from_primitive_string("1., 2.", &item!(DAffine2)), None);
 	}
 }
 

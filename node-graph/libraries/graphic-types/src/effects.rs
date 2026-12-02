@@ -7,7 +7,7 @@ use crate::adjustment::Adjustment;
 use crate::filters::{Convolution, NoiseDistribution};
 use crate::masks::{MaskMode, mask_feather_sigma};
 use crate::parameters::{ParameterVisitor, ReadParameters, WriteParameters};
-use crate::resampling::RadialBlurMethod;
+use crate::resampling::{DisplaceMode, RadialBlurMethod, WaveType, confines_to_frame};
 use core_types::ATTR_TRANSFORM;
 use core_types::Color;
 use core_types::blending::BlendMode;
@@ -22,7 +22,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use vector_types::gradient::GradientEvaluator;
 use vector_types::vector::style::StrokeAlign;
-use vector_types::{Gradient, GradientSettings};
+use vector_types::{Gradient, GradientSettings, GradientSpread};
 
 /// The image operation an [`Effect`] carries out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, CacheHash)]
@@ -70,6 +70,20 @@ pub enum EffectKind {
 	MotionBlur,
 	/// Smears the content around a center or toward it.
 	RadialBlur,
+	/// Turns the content within a circle, the most at its center.
+	Twirl,
+	/// Squeezes the content toward the center of a circle, or pushes it out.
+	Pinch,
+	/// Bulges the content out from the center of a circle as if wrapped around a ball, or sinks it.
+	Spherize,
+	/// Wraps the content within a square around its center, or unwraps it.
+	PolarCoordinates,
+	/// Moves the content by crossing ripples, like the surface of a pond.
+	Ripple,
+	/// Moves the content by undulations of random lengths across and down.
+	Wave,
+	/// Moves each point of the content by how light a map is there.
+	Displace,
 	// The adjustments, which change each color of the content on its own, as their nodes of the same names do
 	Desaturate,
 	GammaCorrection,
@@ -117,6 +131,13 @@ impl std::fmt::Display for EffectKind {
 			Self::Dissolve => "Dissolve",
 			Self::MotionBlur => "Motion Blur",
 			Self::RadialBlur => "Radial Blur",
+			Self::Twirl => "Twirl",
+			Self::Pinch => "Pinch",
+			Self::Spherize => "Spherize",
+			Self::PolarCoordinates => "Polar Coordinates",
+			Self::Ripple => "Ripple",
+			Self::Wave => "Wave",
+			Self::Displace => "Displace",
 			Self::Desaturate => "Desaturate",
 			Self::GammaCorrection => "Gamma Correction",
 			Self::MakeOpaque => "Make Opaque",
@@ -463,7 +484,7 @@ impl Effects {
 		runs
 	}
 
-	/// Moves the transforms the effects were stamped at onto content whose `baked` transform went into its geometry, and the graphics and radial blur centers that follow the content with them.
+	/// Moves the transforms the effects were stamped at onto content whose `baked` transform went into its geometry, and the graphics and the circles and squares of radial blurs and warps that follow the content with them.
 	pub fn rebase_stamped_transforms(&mut self, baked: DAffine2) {
 		if let Some(transforms) = self.0.iter_attribute_values_mut::<DAffine2>(ATTR_TRANSFORM) {
 			transforms.for_each(|transform| *transform = rebased_stamped_transform(*transform, baked));
@@ -474,25 +495,31 @@ impl Effects {
 			return;
 		}
 		for effect in self.0.iter_element_values_mut() {
-			let key = match effect.kind() {
-				EffectKind::Mask => "mask",
-				EffectKind::Blur => "radius_mask",
-				EffectKind::PaintOverlay | EffectKind::Outline => "paint",
-				EffectKind::BevelAndEmboss => "texture",
+			let keys: &[&str] = match effect.kind() {
+				EffectKind::Mask => &["mask"],
+				EffectKind::Blur => &["radius_mask"],
+				EffectKind::PaintOverlay | EffectKind::Outline => &["paint"],
+				EffectKind::BevelAndEmboss => &["texture"],
+				EffectKind::Displace => &["displacement", "x_displacement", "y_displacement"],
 				_ => continue,
 			};
-			if let Some(graphic) = effect.0.attribute_mut::<Graphic>(key) {
-				*graphic = Graphic::Graphic(Box::new(Item::new_from_element(std::mem::take(graphic)).with_attribute(ATTR_TRANSFORM, baked)));
+			for key in keys {
+				if let Some(graphic) = effect.0.attribute_mut::<Graphic>(key) {
+					*graphic = Graphic::Graphic(Box::new(Item::new_from_element(std::mem::take(graphic)).with_attribute(ATTR_TRANSFORM, baked)));
+				}
 			}
 		}
 
-		// A radial blur's center is a position measured from the effect space's origin, which moves by the translation `baked` took from the content
+		// A radial blur's or warp's transform is placed from the effect space's origin, which moves by the translation `baked` took from the content
 		for index in 0..self.0.len() {
 			let stamped_transform = self.0.attribute_cloned_or_default::<DAffine2>(ATTR_TRANSFORM, index);
 			if let Some(effect) = self.0.element_mut(index)
-				&& matches!(effect.kind(), EffectKind::RadialBlur)
-			{
-				*effect.0.attribute_mut_or_insert_default::<DVec2>("center") += stamped_transform.matrix2 * baked.translation;
+				&& matches!(
+					effect.kind(),
+					EffectKind::RadialBlur | EffectKind::Twirl | EffectKind::Pinch | EffectKind::Spherize | EffectKind::PolarCoordinates
+				) {
+				let transform = effect.0.attribute_mut_or_insert_default::<DAffine2>("transform");
+				transform.translation += stamped_transform.matrix2 * baked.translation;
 			}
 		}
 	}
@@ -554,6 +581,11 @@ pub fn spans_along_axes(linear_map: DMat2) -> DVec2 {
 fn same_linear_part(first: DMat2, second: DMat2) -> bool {
 	let scale = first.x_axis.abs().max_element().max(first.y_axis.abs().max_element());
 	first.abs_diff_eq(second, 1e-9 * scale)
+}
+
+/// Whether a transform flattens what it places onto a line or a point, so nothing can be measured within it.
+pub(crate) fn collapses(transform: &DAffine2) -> bool {
+	!transform.matrix2.determinant().is_normal()
 }
 
 /// For PSD interop, an outer glow filled with a gradient fades out once its strength before range and contour falls below this.
@@ -966,7 +998,7 @@ pub enum EffectOperation {
 	MotionBlur {
 		/// The direction of the line, in degrees counterclockwise from the right.
 		angle: f64,
-		/// How long the line each point is smeared along is.
+		/// How long the line each point is smeared along is, ignoring its sign.
 		distance: f64,
 		/// Whether to blend the colors with their gamma encoding rather than in linear light.
 		gamma: bool,
@@ -976,10 +1008,78 @@ pub enum EffectOperation {
 		method: RadialBlurMethod,
 		/// How far the blur smears, by the degrees of a spin or twice the percentage of the distance to the center of a zoom, up to 360.
 		amount: f64,
-		/// The point the blur spins around or zooms toward, measured from the effect space's origin (the content's).
-		center: DVec2,
+		/// Places the unit circle (of diameter 1, centered at the origin) in the effect space, measured from its origin (the content's).
+		/// Its translation is the center the blur spins around or zooms toward, and a spin follows the ellipses it makes of circles around that center.
+		transform: DAffine2,
 		/// Whether to blend the colors with their gamma encoding rather than in linear light.
 		gamma: bool,
+	},
+	/// Acts within the ellipse its `transform` makes of the unit circle (of diameter 1, centered at the origin) in the effect space, like Pinch and Spherize.
+	Twirl {
+		/// Degrees, which the center turns through.
+		angle: f64,
+		transform: DAffine2,
+	},
+	Pinch {
+		/// Percent.
+		amount: f64,
+		transform: DAffine2,
+	},
+	/// If `cylindrical`, acts within an endless band as wide as the square around the ellipse, bending along the transform's x axis.
+	Spherize {
+		/// Percent.
+		amount: f64,
+		cylindrical: bool,
+		transform: DAffine2,
+	},
+	/// Wraps the square from -0.5 to 0.5 that its `transform` places in the effect space around the ellipse inscribed in it, clearing what lies outside the square.
+	PolarCoordinates {
+		/// Whether it unwraps the content from around the square's center rather than wrapping it around.
+		inverse: bool,
+		transform: DAffine2,
+	},
+	/// Moves the content by crossing ripples measured from the frame's corner.
+	Ripple {
+		/// Percent, of how far the size moves the content at most.
+		amount: f64,
+		/// How far apart the ripples are, which also sets how far they move the content. A negative size turns them a half turn about the content's origin.
+		size: f64,
+		edge_mode: GradientSpread,
+	},
+	/// Moves the content across by undulations down the frame and down by undulations across it, from the frame's corner, summed over generators of random wavelengths, amplitudes, and phases.
+	Wave {
+		wave_type: WaveType,
+		total_generators: u32,
+		/// The shortest and longest the generators' undulations repeat over, which mirror them where negative.
+		wavelength_min: f64,
+		wavelength_max: f64,
+		/// The least and most the generators move the content, which move it the opposite way where negative.
+		amplitude_min: f64,
+		amplitude_max: f64,
+		/// Percent, reversing the movement across where negative.
+		horizontal_scale: f64,
+		/// Percent, reversing the movement down where negative.
+		vertical_scale: f64,
+		edge_mode: GradientSpread,
+		seed: u32,
+	},
+	/// Moves each point of the content by the luminance there of maps drawn over the same pixels (see [`EffectOperation::displacement_maps`]).
+	/// Each map is placed in the space the content's item is, and is transparent past its edges, which moves nothing.
+	Displace {
+		mode: DisplaceMode,
+		/// The map read in Angle mode.
+		displacement: Graphic,
+		/// Degrees counterclockwise from the right, which lighter areas move the content toward.
+		angle: f64,
+		/// How far the map moves the content where its amount (see [`crate::resampling::displacement_amount`]) is 1.
+		distance: f64,
+		/// The map moving the content right in X and Y mode.
+		x_displacement: Graphic,
+		/// The map moving the content down in X and Y mode.
+		y_displacement: Graphic,
+		/// How far the maps moving the content right and down move it where their amounts are 1.
+		offset: DVec2,
+		edge_mode: GradientSpread,
 	},
 	Adjustment(Adjustment),
 }
@@ -1028,6 +1128,13 @@ impl EffectOperation {
 			Self::Dissolve { .. } => EffectKind::Dissolve,
 			Self::MotionBlur { .. } => EffectKind::MotionBlur,
 			Self::RadialBlur { .. } => EffectKind::RadialBlur,
+			Self::Twirl { .. } => EffectKind::Twirl,
+			Self::Pinch { .. } => EffectKind::Pinch,
+			Self::Spherize { .. } => EffectKind::Spherize,
+			Self::PolarCoordinates { .. } => EffectKind::PolarCoordinates,
+			Self::Ripple { .. } => EffectKind::Ripple,
+			Self::Wave { .. } => EffectKind::Wave,
+			Self::Displace { .. } => EffectKind::Displace,
 			Self::Adjustment(adjustment) => adjustment.kind(),
 		}
 	}
@@ -1071,8 +1178,33 @@ impl EffectOperation {
 				..
 			} => (highlight_color.a() <= 0. && shadow_color.a() <= 0.) || (*size <= 0. && gloss_contour.is_identity()),
 			Self::PaintOverlay { opacity, .. } => *opacity <= 0.,
-			Self::MotionBlur { distance, .. } => *distance <= 0.,
-			Self::RadialBlur { amount, .. } => *amount <= 0.,
+			Self::MotionBlur { distance, .. } => *distance == 0.,
+			// A transform collapsing its circle or square onto a line leaves nothing to act within
+			Self::RadialBlur { amount, transform, .. } => *amount <= 0. || collapses(transform),
+			Self::Twirl { angle, transform } => *angle == 0. || collapses(transform),
+			Self::Pinch { amount, transform } | Self::Spherize { amount, transform, .. } => *amount == 0. || collapses(transform),
+			// It clears what lies outside its square, which is everything where the square collapses
+			Self::PolarCoordinates { .. } => false,
+			Self::Ripple { amount, size, .. } => *amount == 0. || *size == 0.,
+			Self::Wave {
+				total_generators,
+				wavelength_min,
+				wavelength_max,
+				amplitude_min,
+				amplitude_max,
+				horizontal_scale,
+				vertical_scale,
+				..
+			} => {
+				let no_wavelengths = *wavelength_min == 0. && *wavelength_max == 0.;
+				let no_amplitudes = *amplitude_min == 0. && *amplitude_max == 0.;
+				let no_scales = *horizontal_scale == 0. && *vertical_scale == 0.;
+				*total_generators == 0 || no_wavelengths || no_amplitudes || no_scales
+			}
+			Self::Displace { mode, distance, offset, .. } => match mode {
+				DisplaceMode::Angle => *distance == 0.,
+				DisplaceMode::XAndY => *offset == DVec2::ZERO,
+			},
 			Self::Adjustment(Adjustment::ColorOverlay { color, opacity, .. }) => color.a() <= 0. || *opacity <= 0.,
 			Self::Mask { density, .. } => *density <= 0.,
 			Self::Feather { distance } => *distance <= 0.,
@@ -1090,10 +1222,11 @@ impl EffectOperation {
 		matches!(self, Self::Blur { radius_mask, .. } if !radius_mask.draws_nothing())
 	}
 
-	/// Whether this operation reads the pixels around each one of the image the effects before it leave, like a blur, rather than casting from the content's shape or changing each pixel alone.
+	/// Whether this operation reads the pixels around each one of the image the effects before it leave, like a blur or a warp, rather than casting from the content's shape or changing each pixel alone.
 	pub fn reads_pixels_around(&self) -> bool {
 		match self {
 			Self::Blur { .. } | Self::MotionBlur { .. } | Self::RadialBlur { .. } => true,
+			Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } | Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => true,
 			Self::ConvolutionKernel { .. } | Self::Emboss { .. } | Self::FindEdges | Self::MinimumMaximum { .. } | Self::Sharpen { .. } | Self::HighPass { .. } => true,
 			// Cast from the content's shape, reading a mask's own image or a feather's map, or changing each pixel alone
 			Self::DropShadow { .. }
@@ -1163,39 +1296,50 @@ impl EffectOperation {
 			Self::FindEdges => std::f64::consts::SQRT_2 + 2.,
 			Self::MinimumMaximum { radius, .. } => radius.max(0.).ceil() + 1.,
 			// The line reaches half its length each way, past which its box leans half a pixel and its shears interpolate two pixels
-			Self::MotionBlur { distance, .. } => distance.max(0.) / 2. + 3.,
-			// It reaches farther from content lying farther from its center, which `Effects::reach_around` measures
-			Self::RadialBlur { .. } => 0.,
+			Self::MotionBlur { distance, .. } => distance.abs() / 2. + 3.,
+			// They reach as far as `Effects::reach_around` measures from where the content lies
+			Self::RadialBlur { .. } | Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } => 0.,
+			// Interpolating reads a pixel past the farthest a displacement moves the content, unless it keeps the result within the frame
+			Self::Ripple { edge_mode, .. } | Self::Wave { edge_mode, .. } | Self::Displace { edge_mode, .. } if confines_to_frame(*edge_mode) => 0.,
+			Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => self.displacement_reach() + 1.,
 			Self::PaintOverlay { .. } | Self::AddNoise { .. } | Self::Dissolve { .. } | Self::Adjustment(_) => 0.,
 		}
 	}
 
-	/// The graphic this operation paints with that renderers draw over the content's pixels on their own: a paint overlay's paint, an outline's drawn paint, a bevel's texture, a mask's graphic, or a blur's radius mask.
-	/// An operation that changes nothing draws none, since renderers skip it.
-	pub fn drawn_paint(&self) -> Option<&Graphic> {
-		if self.changes_nothing() {
-			return None;
-		}
-
+	/// How far past the content this operation paints as [`Self::painted_reach`] measures it, in document pixels, given how far the effects before it have `painted` past the content's frame.
+	/// What they painted there is carried along by a displacement kept within the frame, which moves it outside the frame.
+	pub fn reach_past(&self, painted: f64) -> f64 {
 		match self {
-			Self::PaintOverlay { paint, .. } => Some(paint),
-			Self::Outline { paint, contour_gradient, .. } => match OutlineFill::of(paint, *contour_gradient)? {
-				OutlineFill::Drawn(paint) => Some(paint),
-				_ => None,
-			},
-			Self::BevelAndEmboss { texture, .. } => (!matches!(texture, Graphic::None(_) | Graphic::NoneList(_))).then_some(texture),
-			Self::Mask { mask, .. } => Some(mask),
-			Self::Blur { radius_mask, .. } => self.varies_blur_radius().then_some(radius_mask),
-			_ => None,
+			Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } if painted > 0. => self.displacement_reach() + 1.,
+			_ => self.painted_reach(),
 		}
 	}
 
-	/// Whether the graphic this operation draws with is placed in the content's own space, so it moves with the content, rather than in the space the content's item is placed in.
-	/// A paint lies there as given, like a fill's, while a mask's graphic is expressed relative to the content's placement at the time with [`linked_to_content`].
+	/// The graphics this operation paints with that renderers draw over the content's pixels on their own, in order: a paint overlay's paint, an outline's drawn paint, a bevel's texture, a mask's graphic, a blur's radius mask, or a displacement's maps.
+	/// Only a displacement draws more than one, and an operation that changes nothing draws none, since renderers skip it.
+	pub fn drawn_paints(&self) -> impl Iterator<Item = &Graphic> {
+		let paints = match self {
+			_ if self.changes_nothing() => [None, None],
+			Self::PaintOverlay { paint, .. } => [Some(paint), None],
+			Self::Outline { paint, contour_gradient, .. } => match OutlineFill::of(paint, *contour_gradient) {
+				Some(OutlineFill::Drawn(paint)) => [Some(paint), None],
+				_ => [None, None],
+			},
+			Self::BevelAndEmboss { texture, .. } => [(!matches!(texture, Graphic::None(_) | Graphic::NoneList(_))).then_some(texture), None],
+			Self::Mask { mask, .. } => [Some(mask), None],
+			Self::Blur { radius_mask, .. } => [self.varies_blur_radius().then_some(radius_mask), None],
+			Self::Displace { .. } => self.displacement_maps().map(|map| map.map(|(map, _)| map)),
+			_ => [None, None],
+		};
+		paints.into_iter().flatten()
+	}
+
+	/// Whether the graphics this operation draws with are placed in the content's own space, so they move with the content, rather than in the space the content's item is placed in.
+	/// A paint lies there as given, like a fill's, while a mask's graphic or a displacement map is expressed relative to the content's placement at the time with [`linked_to_content`].
 	pub fn drawn_paint_follows_content(&self) -> bool {
 		matches!(
 			self,
-			Self::Mask { .. } | Self::Blur { .. } | Self::PaintOverlay { .. } | Self::Outline { .. } | Self::BevelAndEmboss { .. }
+			Self::Mask { .. } | Self::Blur { .. } | Self::PaintOverlay { .. } | Self::Outline { .. } | Self::BevelAndEmboss { .. } | Self::Displace { .. }
 		)
 	}
 
@@ -1205,6 +1349,11 @@ impl EffectOperation {
 			if !length.is_finite() {
 				*length = 0.;
 			}
+		};
+		let finite_transform = |transform: &mut DAffine2| {
+			let mut values = transform.to_cols_array();
+			values.iter_mut().for_each(finite);
+			*transform = DAffine2::from_cols_array(&values);
 		};
 
 		match &mut self {
@@ -1237,7 +1386,32 @@ impl EffectOperation {
 			Self::AddNoise { amount, .. } => finite(amount),
 			Self::Dissolve { opacity, .. } => finite(opacity),
 			Self::MotionBlur { angle, distance, .. } => [angle, distance].into_iter().for_each(finite),
-			Self::RadialBlur { amount, center, .. } => [amount, &mut center.x, &mut center.y].into_iter().for_each(finite),
+			Self::RadialBlur { amount, transform, .. } => {
+				finite(amount);
+				finite_transform(transform);
+			}
+			Self::Twirl { angle, transform } => {
+				finite(angle);
+				finite_transform(transform);
+			}
+			Self::Pinch { amount, transform } | Self::Spherize { amount, transform, .. } => {
+				finite(amount);
+				finite_transform(transform);
+			}
+			Self::PolarCoordinates { transform, .. } => finite_transform(transform),
+			Self::Ripple { amount, size, .. } => [amount, size].into_iter().for_each(finite),
+			Self::Wave {
+				wavelength_min,
+				wavelength_max,
+				amplitude_min,
+				amplitude_max,
+				horizontal_scale,
+				vertical_scale,
+				..
+			} => [wavelength_min, wavelength_max, amplitude_min, amplitude_max, horizontal_scale, vertical_scale]
+				.into_iter()
+				.for_each(finite),
+			Self::Displace { angle, distance, offset, .. } => [angle, distance, &mut offset.x, &mut offset.y].into_iter().for_each(finite),
 			Self::PaintOverlay { .. } | Self::ConvolutionKernel { .. } | Self::FindEdges | Self::Adjustment(_) => {}
 		}
 		self
@@ -1375,8 +1549,52 @@ impl EffectOperation {
 			EffectKind::RadialBlur => Self::RadialBlur {
 				method: RadialBlurMethod::default(),
 				amount: 0.,
-				center: DVec2::ZERO,
+				transform: DAffine2::IDENTITY,
 				gamma: false,
+			},
+			EffectKind::Twirl => Self::Twirl {
+				angle: 0.,
+				transform: DAffine2::IDENTITY,
+			},
+			EffectKind::Pinch => Self::Pinch {
+				amount: 0.,
+				transform: DAffine2::IDENTITY,
+			},
+			EffectKind::Spherize => Self::Spherize {
+				amount: 0.,
+				cylindrical: false,
+				transform: DAffine2::IDENTITY,
+			},
+			EffectKind::PolarCoordinates => Self::PolarCoordinates {
+				inverse: false,
+				transform: DAffine2::IDENTITY,
+			},
+			EffectKind::Ripple => Self::Ripple {
+				amount: 0.,
+				size: 16.,
+				edge_mode: GradientSpread::Clear,
+			},
+			EffectKind::Wave => Self::Wave {
+				wave_type: WaveType::default(),
+				total_generators: 0,
+				wavelength_min: 0.,
+				wavelength_max: 0.,
+				amplitude_min: 0.,
+				amplitude_max: 0.,
+				horizontal_scale: 0.,
+				vertical_scale: 0.,
+				edge_mode: GradientSpread::Clear,
+				seed: 0,
+			},
+			EffectKind::Displace => Self::Displace {
+				mode: DisplaceMode::default(),
+				displacement: Graphic::default(),
+				angle: 0.,
+				distance: 0.,
+				x_displacement: Graphic::default(),
+				y_displacement: Graphic::default(),
+				offset: DVec2::ZERO,
+				edge_mode: GradientSpread::Clear,
 			},
 			EffectKind::Desaturate => Self::Adjustment(Adjustment::Desaturate { method: Default::default() }),
 			EffectKind::GammaCorrection => Self::Adjustment(Adjustment::GammaCorrection { gamma: 0., inverse: false }),
@@ -1642,11 +1860,75 @@ impl EffectOperation {
 				visitor.parameter("distance", distance, 10.);
 				visitor.parameter("gamma", gamma, false);
 			}
-			Self::RadialBlur { method, amount, center, gamma } => {
+			Self::RadialBlur { method, amount, transform, gamma } => {
 				visitor.parameter("method", method, RadialBlurMethod::default());
 				visitor.parameter("amount", amount, 10.);
-				visitor.parameter("center", center, DVec2::ZERO);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
 				visitor.parameter("gamma", gamma, false);
+			}
+			Self::Twirl { angle, transform } => {
+				visitor.parameter("angle", angle, 50.);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
+			}
+			Self::Pinch { amount, transform } => {
+				visitor.parameter("amount", amount, 50.);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
+			}
+			Self::Spherize { amount, cylindrical, transform } => {
+				visitor.parameter("amount", amount, 100.);
+				visitor.parameter("cylindrical", cylindrical, false);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
+			}
+			Self::PolarCoordinates { inverse, transform } => {
+				visitor.parameter("inverse", inverse, false);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
+			}
+			Self::Ripple { amount, size, edge_mode } => {
+				visitor.parameter("amount", amount, 100.);
+				visitor.parameter("size", size, 16.);
+				visitor.parameter("edge_mode", edge_mode, GradientSpread::Clear);
+			}
+			Self::Wave {
+				wave_type,
+				total_generators,
+				wavelength_min,
+				wavelength_max,
+				amplitude_min,
+				amplitude_max,
+				horizontal_scale,
+				vertical_scale,
+				edge_mode,
+				seed,
+			} => {
+				visitor.parameter("wave_type", wave_type, WaveType::default());
+				visitor.parameter("total_generators", total_generators, 5);
+				visitor.parameter("wavelength_min", wavelength_min, 20.);
+				visitor.parameter("wavelength_max", wavelength_max, 240.);
+				visitor.parameter("amplitude_min", amplitude_min, 4.);
+				visitor.parameter("amplitude_max", amplitude_max, 28.);
+				visitor.parameter("horizontal_scale", horizontal_scale, 100.);
+				visitor.parameter("vertical_scale", vertical_scale, 100.);
+				visitor.parameter("edge_mode", edge_mode, GradientSpread::Clear);
+				visitor.parameter("seed", seed, 0);
+			}
+			Self::Displace {
+				mode,
+				displacement,
+				angle,
+				distance,
+				x_displacement,
+				y_displacement,
+				offset,
+				edge_mode,
+			} => {
+				visitor.parameter("mode", mode, DisplaceMode::default());
+				visitor.parameter("displacement", displacement, Graphic::default());
+				visitor.parameter("angle", angle, 135.);
+				visitor.parameter("distance", distance, 10.);
+				visitor.parameter("x_displacement", x_displacement, Graphic::default());
+				visitor.parameter("y_displacement", y_displacement, Graphic::default());
+				visitor.parameter("offset", offset, DVec2::splat(10.));
+				visitor.parameter("edge_mode", edge_mode, GradientSpread::Clear);
 			}
 			Self::Adjustment(adjustment) => adjustment.visit_parameters(visitor),
 		}
@@ -1817,10 +2099,64 @@ mod tests {
 			EffectOperation::RadialBlur {
 				method: RadialBlurMethod::Zoom,
 				amount: 40.,
-				center: DVec2::new(10., -25.),
+				transform: DAffine2::from_translation(DVec2::new(10., -25.)),
 				gamma: false,
 			},
 			EffectOperation::default_for(EffectKind::RadialBlur),
+			EffectOperation::Twirl {
+				angle: -200.,
+				transform: DAffine2::from_scale_angle_translation(DVec2::new(80., 40.), 0.3, DVec2::new(5., 6.)),
+			},
+			EffectOperation::Pinch {
+				amount: -30.,
+				transform: DAffine2::from_scale(DVec2::splat(50.)),
+			},
+			EffectOperation::Spherize {
+				amount: 60.,
+				cylindrical: true,
+				transform: DAffine2::from_translation(DVec2::new(-3., 4.)) * DAffine2::from_angle(std::f64::consts::FRAC_PI_2),
+			},
+			EffectOperation::PolarCoordinates {
+				inverse: true,
+				transform: DAffine2::from_cols_array(&[30., 0., 10., 20., 15., 10.]),
+			},
+			EffectOperation::Ripple {
+				amount: -250.,
+				size: 32.,
+				edge_mode: GradientSpread::Pad,
+			},
+			EffectOperation::Wave {
+				wave_type: WaveType::Triangle,
+				total_generators: 3,
+				wavelength_min: 15.,
+				wavelength_max: 60.,
+				amplitude_min: 2.,
+				amplitude_max: 9.,
+				horizontal_scale: 100.,
+				vertical_scale: 40.,
+				edge_mode: GradientSpread::Repeat,
+				seed: 7,
+			},
+			EffectOperation::Displace {
+				mode: DisplaceMode::Angle,
+				displacement: Graphic::from(Color::RED),
+				angle: -30.,
+				distance: 25.,
+				x_displacement: Graphic::default(),
+				y_displacement: Graphic::default(),
+				offset: DVec2::splat(10.),
+				edge_mode: GradientSpread::Repeat,
+			},
+			EffectOperation::Displace {
+				mode: DisplaceMode::XAndY,
+				displacement: Graphic::default(),
+				angle: 135.,
+				distance: 10.,
+				x_displacement: Graphic::from(Color::RED),
+				y_displacement: Graphic::from(Color::GREEN),
+				offset: DVec2::new(25., -5.),
+				edge_mode: GradientSpread::Pad,
+			},
 		];
 
 		for operation in operations {
@@ -1869,13 +2205,37 @@ mod tests {
 		carrying_nothing.0.set_attribute("radius_mask", Graphic::GraphicList(List::new()));
 		for row in [row, carrying_empty, carrying_nothing] {
 			let operation = row.operation();
-			assert!(!operation.varies_blur_radius() && operation.drawn_paint().is_none(), "{operation:?}");
+			assert!(!operation.varies_blur_radius() && operation.drawn_paints().next().is_none(), "{operation:?}");
 		}
 
 		// A radius mask drawing something varies the blur and draws as its paint
 		let masked = blur(Graphic::from(Color::WHITE));
 		assert!(Effect::new(&masked).0.attribute::<Graphic>("radius_mask").is_some());
-		assert!(masked.varies_blur_radius() && masked.drawn_paint() == Some(&Graphic::from(Color::WHITE)));
+		assert!(masked.varies_blur_radius() && masked.drawn_paints().eq([&Graphic::from(Color::WHITE)]));
+	}
+
+	#[test]
+	fn displacements_draw_only_the_maps_their_mode_reads() {
+		let [displacement, x_displacement, y_displacement] = [Color::RED, Color::GREEN, Color::BLUE].map(Graphic::from);
+		let displace = |mode, distance| EffectOperation::Displace {
+			mode,
+			displacement: displacement.clone(),
+			angle: 135.,
+			distance,
+			x_displacement: x_displacement.clone(),
+			y_displacement: y_displacement.clone(),
+			offset: DVec2::new(0., distance),
+			edge_mode: GradientSpread::Clear,
+		};
+
+		assert!(displace(DisplaceMode::Angle, 10.).drawn_paints().eq([&displacement]));
+		assert!(displace(DisplaceMode::XAndY, 10.).drawn_paints().eq([&x_displacement, &y_displacement]));
+
+		// Without a distance, each mode changes nothing and draws no maps
+		for mode in [DisplaceMode::Angle, DisplaceMode::XAndY] {
+			let operation = displace(mode, 0.);
+			assert!(operation.changes_nothing() && operation.drawn_paints().next().is_none(), "{operation:?}");
+		}
 	}
 
 	#[test]
@@ -2183,6 +2543,31 @@ mod tests {
 		effects.rebase_stamped_transforms(placement);
 		assert!(nested_placement(&mask_of(&effects)).abs_diff_eq(drawn_at, 1e-9));
 
+		// Each of a displacement's maps follows the content the same way, whichever its mode reads
+		let mut effects = Effects::from_operations([EffectOperation::Displace {
+			mode: DisplaceMode::Angle,
+			displacement: linked_to_content(mask.clone(), placement),
+			angle: 135.,
+			distance: 10.,
+			x_displacement: linked_to_content(mask.clone(), placement),
+			y_displacement: linked_to_content(mask.clone(), placement),
+			offset: DVec2::splat(10.),
+			edge_mode: GradientSpread::Clear,
+		}]);
+		effects.rebase_stamped_transforms(placement);
+		let Some(EffectOperation::Displace {
+			displacement,
+			x_displacement,
+			y_displacement,
+			..
+		}) = effects.operations().next()
+		else {
+			panic!("the row should stay a displacement")
+		};
+		for map in [displacement, x_displacement, y_displacement] {
+			assert!(nested_placement(&map).abs_diff_eq(drawn_at, 1e-9));
+		}
+
 		// A blur's radius mask follows the content the same way
 		let blur = EffectOperation::Blur {
 			radius_mask: linked_to_content(mask, placement),
@@ -2205,30 +2590,60 @@ mod tests {
 	}
 
 	#[test]
-	fn baking_the_content_placement_into_its_geometry_keeps_radial_blur_centers_in_place() {
+	fn baking_the_content_placement_into_its_geometry_keeps_radial_blur_and_warp_transforms_in_place() {
 		// Stamped on stretched and turned content, which `placement` then moves before going into the content's geometry
 		let stamped = DAffine2::from_scale_angle_translation(DVec2::new(1.5, 0.5), 0.1, DVec2::ZERO);
 		let placement = DAffine2::from_scale_angle_translation(DVec2::new(2., 3.), 0.5, DVec2::new(200., 100.));
+		let transform = DAffine2::from_scale_angle_translation(DVec2::new(30., 12.), -0.4, DVec2::new(5., 7.));
 
-		for method in [RadialBlurMethod::Spin, RadialBlurMethod::Zoom] {
-			let mut effects = Effects::from_operations([EffectOperation::RadialBlur {
-				method,
+		let operations = [
+			EffectOperation::RadialBlur {
+				method: RadialBlurMethod::Spin,
 				amount: 10.,
-				center: DVec2::new(5., 7.),
+				transform,
 				gamma: false,
-			}]);
+			},
+			EffectOperation::RadialBlur {
+				method: RadialBlurMethod::Zoom,
+				amount: 10.,
+				transform,
+				gamma: false,
+			},
+			EffectOperation::Twirl { angle: 90., transform },
+			EffectOperation::Pinch { amount: 50., transform },
+			EffectOperation::Spherize {
+				amount: 50.,
+				cylindrical: false,
+				transform,
+			},
+			EffectOperation::PolarCoordinates { inverse: false, transform },
+		];
+		for operation in operations {
+			let mut effects = Effects::from_operations([operation.clone()]);
 			effects.0.set_attribute(ATTR_TRANSFORM, 0, stamped);
-			let pivot = |effects: &Effects, content_transform: DAffine2| {
-				let Some(EffectOperation::RadialBlur { center, .. }) = effects.operations().next() else {
-					panic!("the row should stay a radial blur")
+
+			// Where the circle's center and the ends of its axes lie in the space the content is placed in
+			let placed = |effects: &Effects, content_transform: DAffine2| {
+				let transform = match effects.operations().next() {
+					Some(
+						EffectOperation::RadialBlur { transform, .. }
+						| EffectOperation::Twirl { transform, .. }
+						| EffectOperation::Pinch { transform, .. }
+						| EffectOperation::Spherize { transform, .. }
+						| EffectOperation::PolarCoordinates { transform, .. },
+					) => transform,
+					_ => panic!("the row should stay the same effect"),
 				};
-				effect_space(content_transform, effects.0.attribute_cloned_or_default(ATTR_TRANSFORM, 0)).transform_point2(center)
+				let space = effect_space(content_transform, effects.0.attribute_cloned_or_default(ATTR_TRANSFORM, 0));
+				[DVec2::ZERO, DVec2::X, DVec2::Y].map(|point| (space * transform).transform_point2(point))
 			};
 
-			let before = pivot(&effects, placement);
+			let before = placed(&effects, placement);
 			effects.rebase_stamped_transforms(placement);
-			let after = pivot(&effects, DAffine2::IDENTITY);
-			assert!(after.abs_diff_eq(before, 1e-9), "{method:?}: {before} moved to {after}");
+			let after = placed(&effects, DAffine2::IDENTITY);
+			for (before, after) in before.into_iter().zip(after) {
+				assert!(after.abs_diff_eq(before, 1e-9), "{operation:?}: {before} moved to {after}");
+			}
 		}
 	}
 }
