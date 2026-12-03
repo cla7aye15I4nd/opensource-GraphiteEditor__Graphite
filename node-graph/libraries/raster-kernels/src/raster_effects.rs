@@ -7,8 +7,9 @@ use crate::effect_kernels::{BlurKernel, MAX_DIRECT_BOX_RADIUS, NEGLIGIBLE_LENGTH
 use crate::generators::pattern_sampler;
 use crate::layer_blending::blend_layer;
 use crate::masks::{feather_strength, mask_strength, masked, masked_box_blur_luminances, masked_radius_blur, masked_radius_blur_codes, variable_box_blur};
-use crate::resample_kernels::{MotionBlurShear, displaced, frame_warped, motion_blurred, radial_blurred};
+use crate::resample_kernels::{MotionBlurShear, displaced, frame_warped, halftoned, motion_blurred, pixelated, radial_blurred};
 use crate::value_effects::{adjusted_gradient, adjustments, evaluate_gradient_effects, filled_color};
+use crate::warp_kernels::WarpRasterizer;
 use core_types::FallibleVec2Operations;
 use core_types::blending::BlendMode;
 use core_types::color::{linear_to_srgb, srgb_to_linear};
@@ -26,7 +27,7 @@ use graphic_types::effects::{
 use graphic_types::filters::sharpens_coverage;
 use graphic_types::generator::GeneratorPattern;
 use graphic_types::masks::masked_radius_blur_levels;
-use graphic_types::resampling::{DisplacementField, EffectFrame, FrameWarp, RadialBlur, map_displacement, warp_frame};
+use graphic_types::resampling::{DisplacementField, EffectFrame, FrameWarp, HalftoneScreen, RadialBlur, map_displacement, warp_frame, warp_of};
 use raster_types::parallel_rows::fill_rows;
 use raster_types::{CPU, Image, Raster};
 use std::collections::HashMap;
@@ -199,8 +200,10 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 		// Delete this baking once its callers read back the GPU's renders, which are exact.
 		let pixels_per_length = spans_along_axes(effect_to_pixels);
 
-		// Displacements take the image's own rectangle in the effect space as their frame, which moves with it
+		// The plane's pixels in the effect space, where random fields lie, with its origin at the content's (the image's corner past the margin)
+		let pixels_to_effect = DAffine2::from_mat2(effect_to_pixels.inverse()) * DAffine2::from_translation(-DVec2::new(margin_x as f64, margin_y as f64));
 		let effect_to_plane = DAffine2::from_translation(DVec2::new(margin_x as f64, margin_y as f64)) * DAffine2::from_mat2(effect_to_pixels);
+		// Displacements take the image's own rectangle in the effect space as their frame, which moves with it
 		let frame = EffectFrame::new(DAffine2::from_mat2(effect_to_pixels.inverse()) * DAffine2::from_scale(size), effect_to_plane);
 
 		// A layered effect's coverages become pieces, which the content knocks out once its layer is drawn, and a flattened one is knocked out by the faded content now
@@ -280,12 +283,17 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				size,
 				range,
 				ref contour,
+				noise,
+				jitter,
+				seed,
 				..
 			} => {
 				let Some(paint) = GlowFill::of(color) else { continue };
 				let raw = cast_strength(full.map(|[_, _, _, alpha]| alpha), size, spread, technique, pixels_per_length);
 				let strength = shaped(raw.clone(), range, contour);
-				let glow = knocked_out(glow_tint(&paint, &strength, &raw, true), &full, knockout_fill);
+				let grain = styles::GlowGrain::new(&paint, noise, jitter, seed, pixels_to_effect);
+				let fades = matches!(paint, GlowFill::Gradient { .. }) || noise > 0.;
+				let glow = knocked_out(glow_tint(&paint, &strength, &raw, fades, grain.as_ref()), &full, knockout_fill);
 				place_beneath(&mut pieces, piece(0), &mut beneath, glow);
 			}
 			EffectOperation::InnerShadow {
@@ -312,20 +320,32 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				size,
 				range,
 				ref contour,
+				noise,
+				jitter,
+				seed,
 			} => {
 				let Some(paint) = GlowFill::of(color) else { continue };
+				let outside = full.map(|[_, _, _, alpha]| 1. - alpha);
+
+				// For PSD interop, an edge glow's grain reaches a pixel past its size into the content, measured half a pixel farther so rounding can't decide it
+				let grain = styles::GlowGrain::new(&paint, noise, jitter, seed, pixels_to_effect).map(|grain| match source {
+					GlowSource::Edge => {
+						let reach = (size + 1.) * (pixels_per_length.x * pixels_per_length.y).sqrt() + 0.5;
+						grain.within(&outside.distances_to_silhouette(reach + 1.), reach as f32)
+					}
+					GlowSource::Center => grain,
+				});
 
 				// A glow from the center is strongest where the glow from the edges is weakest
-				let outside = full.map(|[_, _, _, alpha]| 1. - alpha);
 				let mut strength = cast(outside, size, choke, technique, range, contour, pixels_per_length);
 				if source == GlowSource::Center {
 					strength = strength.map(|strength| 1. - strength);
 				}
 
 				// An inner glow doesn't fade, since the content bounds it
-				let glow = match paint {
-					GlowFill::Solid(color) => tinted(&strength, color),
-					GlowFill::Gradient { .. } => glow_tint(&paint, &strength, &strength, false),
+				let glow = match (&paint, &grain) {
+					(GlowFill::Solid(color), None) => tinted(&strength, *color),
+					_ => glow_tint(&paint, &strength, &strength, false, grain.as_ref()),
 				};
 				place_within(&mut pieces, piece(0), &mut full, &mut filled, glow, blend_mode);
 			}
@@ -581,6 +601,21 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				full = warped(&full);
 				filled = filled.map(|filled| warped(&filled));
 			}
+			EffectOperation::Warp { .. } => {
+				// The square the warp's transform places from the content's origin, at the image's corner past the margin
+				let Some((warp, transform)) = warp_of(operation) else { continue };
+				let rasterizer = warp_frame(transform, effect_to_plane).map(|square| WarpRasterizer::new(&warp.mesh(square.size), &square, full.width, full.height));
+
+				merge_beneath(&mut full, &mut filled, &mut beneath);
+
+				// Where its square collapses, it clears everything
+				let warped = |plane: &Plane<[f32; 4]>| match &rasterizer {
+					Some(rasterizer) => rasterizer.warped(plane),
+					None => Plane::new(plane.width, plane.height),
+				};
+				full = warped(&full);
+				filled = filled.map(|filled| warped(&filled));
+			}
 			EffectOperation::Ripple { .. } | EffectOperation::Wave { .. } => {
 				let (Some(frame), Some((field, edge_mode))) = (&frame, DisplacementField::of(operation)) else {
 					continue;
@@ -620,6 +655,30 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				full = displaced(&full, displacement, frame, edge_mode);
 				filled = filled.map(|filled| displaced(&filled, displacement, frame, edge_mode));
 			}
+			EffectOperation::Pixelate { cell_size, offset } => {
+				// Cells no wider than a pixel along either axis hold a pixel each, so they change nothing
+				let Some(frame) = &frame else { continue };
+				if cell_size * pixels_per_length.max_element() <= 1. {
+					continue;
+				}
+
+				merge_beneath(&mut full, &mut filled, &mut beneath);
+				full = pixelated(&full, cell_size, offset, frame);
+				filled = filled.map(|filled| pixelated(&filled, cell_size, offset, frame));
+			}
+			EffectOperation::ColorHalftone { .. } => {
+				let Some(frame) = &frame else { continue };
+				let Some(screens) = HalftoneScreen::of(operation, frame) else { continue };
+
+				// Each pixel's share of the content that the fill left fades the printed dots, rather than printing the faded content's fainter dots
+				merge_beneath(&mut full, &mut filled, &mut beneath);
+				let shares = filled.as_ref().map(|filled| crate::filter_kernels::fill_shares(&full, filled));
+				let unfaded = filled.map(|filled| crate::filter_kernels::at_full_coverage(&filled, &full));
+				full = halftoned(&full, &screens, frame);
+				filled = unfaded
+					.zip(shares)
+					.map(|(unfaded, shares)| crate::filter_kernels::faded_by_shares(&halftoned(&unfaded, &screens, frame), &full, &shares));
+			}
 			EffectOperation::Adjustment(ref adjustment) => {
 				merge_beneath(&mut full, &mut filled, &mut beneath);
 				full = adjust(&full, adjustment);
@@ -636,9 +695,6 @@ fn evaluate(raster: &Raster<CPU>, transform: DAffine2, effects: &Effects, fill: 
 				merge_beneath(&mut full, &mut filled, &mut beneath);
 				// A filter sharpening the coverage fades the fill's result by the share of the full-strength coverage each pixel's fill left, as if the fill faded the result
 				let shares = filled.as_ref().filter(|_| sharpens_coverage(operation)).map(|filled| crate::filter_kernels::fill_shares(&full, filled));
-
-				// The effect space's origin is the content's, at the image's corner past the margin
-				let pixels_to_effect = DAffine2::from_mat2(effect_to_pixels.inverse()) * DAffine2::from_translation(-DVec2::new(margin_x as f64, margin_y as f64));
 				// The fill fades the content after the filter, so the full-strength content decides which of the fill's pixels are visible
 				let filtered_filled = filled.map(|filled| crate::filter_kernels::filter(filled, Some(&full), operation, pixels_to_effect));
 				full = crate::filter_kernels::filter(full, None, operation, pixels_to_effect);
@@ -799,12 +855,22 @@ fn shaped(strength: Plane<f32>, range: f64, contour: &TransferCurve) -> Plane<f3
 	strength.map(|strength| shape_strength(strength as f64, range, &|value| contour.evaluate(value)) as f32)
 }
 
-/// The premultiplied color a glow filled with `paint` paints at each pixel, from its `strength` after range and contour and its `raw` strength before them.
-/// An outer glow `fades` out with its raw strength when filled with a gradient.
-fn glow_tint(paint: &GlowFill, strength: &Plane<f32>, raw: &Plane<f32>, fades: bool) -> Plane<[f32; 4]> {
-	strength
-		.zip(raw, |strength, raw| [strength, raw, 0., 0.])
-		.map(|[strength, raw, ..]| premultiplied_gamma_channels(paint.color_at(strength as f64, raw as f64, fades)))
+/// The premultiplied color a glow filled with `paint` paints at each pixel, from its `strength` after range and contour and its `raw` strength before them, held under its fade if it `fades`.
+/// A `grain` roughens it as [`GlowFill::grained_color_at`] describes, where it reaches. O(width × height × samples per pixel).
+fn glow_tint(paint: &GlowFill, strength: &Plane<f32>, raw: &Plane<f32>, fades: bool, grain: Option<&styles::GlowGrain>) -> Plane<[f32; 4]> {
+	let mut tinted = Plane::<[f32; 4]>::new(strength.width, strength.height);
+	fill_rows(&mut tinted.data, strength.width, |y, row| {
+		for (x, pixel) in row.iter_mut().enumerate() {
+			let index = y * strength.width + x;
+			let (strength, raw) = (strength.data[index] as f64, raw.data[index] as f64);
+			let color = match grain.and_then(|grain| Some((grain, grain.samples([x, y], index)?))) {
+				Some((grain, (samples, count))) => paint.grained_color_at(strength, raw, fades, grain.amounts, &samples[..count], grain.sampling.deviation_scale),
+				None => paint.color_at(strength, raw, fades),
+			};
+			*pixel = premultiplied_gamma_channels(color);
+		}
+	});
+	tinted
 }
 
 /// A silhouette's coverage tinted `color`.
@@ -1503,6 +1569,65 @@ mod tests {
 		}
 	}
 
+	fn warp_effect(style: graphic_types::WarpStyle, bend: f64, transform: DAffine2) -> EffectOperation {
+		EffectOperation::Warp {
+			style,
+			bend,
+			horizontal_distortion: 0.,
+			vertical_distortion: 0.,
+			vertical: false,
+			transform,
+		}
+	}
+
+	#[test]
+	fn warp_effects_keep_the_edge_fade_their_patch_carries_past_their_square() {
+		use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+		// Styles that keep the sides of a square on the image in place but stretch across them, so only the fade of its edge lands past the square
+		for (style, bend) in [(WarpStyle::Twist, 100.), (WarpStyle::Twist, -100.), (WarpStyle::Fisheye, -60.)] {
+			let mut item = Item::new_from_element(Raster::new_cpu(Image {
+				width: 40,
+				height: 20,
+				data: vec![Color::WHITE; 40 * 20],
+			}))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(40., 20.)));
+			let on_image = DAffine2::from_translation(DVec2::new(20., 10.)) * DAffine2::from_scale(DVec2::new(40., 20.));
+			stamp_effect(&mut item, Effect::new(&warp_effect(style, bend, on_image)));
+
+			// The image's outermost pixels are clear, so none of the fade is cut at its edge
+			let evaluated = evaluate_raster_effects(item);
+			let raster = evaluated.element();
+			let (width, height) = (raster.width as usize, raster.height as usize);
+			let outermost = (0..width * height).filter(|index| index % width == 0 || index % width == width - 1 || index / width == 0 || index / width == height - 1);
+			let worst = outermost.map(|index| raster.data[index].a()).fold(0., f32::max);
+			assert!(worst < 1e-3, "{style:?} at {bend} ends at a hard edge with alpha {worst} on a {width} by {height} image");
+		}
+	}
+
+	#[test]
+	fn warp_effects_clear_what_earlier_warps_bent_past_their_square() {
+		use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+		// A square image bent into an arc within a square on it, its ends reaching 0.707 of its width past its sides, then stretched four times as wide
+		let mut item = Item::new_from_element(Raster::new_cpu(Image::new(40, 40, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(40.)));
+		let on_square = DAffine2::from_translation(DVec2::splat(20.)) * DAffine2::from_scale(DVec2::splat(40.));
+		stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Arc, 50., on_square)));
+		let mut item = item.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(160., 40.)));
+
+		// A flag stamped after the stretch, in a run of its own within a square on the stretched image, only raises and lowers what lies within it, clearing the arc's ends past its sides
+		let on_stretched = DAffine2::from_translation(DVec2::new(80., 20.)) * DAffine2::from_scale(DVec2::new(160., 40.));
+		stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Flag, 30., on_stretched)));
+		let evaluated = evaluate_raster_effects(item);
+		let placement: DAffine2 = evaluated.attribute_cloned_or_default(ATTR_TRANSFORM);
+		let raster = evaluated.element();
+
+		let across = |x: u32| placement.transform_point2(DVec2::new((x as f64 + 0.5) / raster.width as f64, 0.)).x;
+		let opaque_columns = (0..raster.width).filter(|&x| (0..raster.height).any(|y| raster.data[(y * raster.width + x) as usize].a() > 0.5));
+		let (left, right) = opaque_columns.fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), x| (left.min(across(x)), right.max(across(x))));
+		assert!((-1.0..10.).contains(&left) && (150.0..161.).contains(&right), "the arc spans {left} to {right}");
+	}
+
 	#[test]
 	fn a_blurs_radius_mask_image_blurs_everything_the_effects_before_it_paint() {
 		// A hard shadow cast 30 pixels right of content 20 wide, far past the blur's own reach of 9
@@ -1719,6 +1844,194 @@ mod tests {
 	}
 
 	#[test]
+	fn glow_grain_is_fixed_to_the_effect_spaces_cells_and_samples_each_one_a_pixel_spans() {
+		let paint = GlowFill::Solid(Color::BLACK);
+		let grain = |seed, pixels_to_effect| styles::GlowGrain::new(&paint, 100., 0., seed, pixels_to_effect).expect("noise roughens the glow");
+		let first = |grain: &styles::GlowGrain, x: usize, y: usize| grain.samples([x, y], 0).map_or(f64::NAN, |(samples, _)| samples[0]);
+
+		// A plane placed three cells right and five down holds the same grain at the same cells
+		let (placed, moved) = (grain(0, DAffine2::IDENTITY), grain(0, DAffine2::from_translation(DVec2::new(3., 5.))));
+		assert_eq!(first(&moved, 0, 0), first(&placed, 3, 5));
+		assert_eq!(first(&moved, 2, 1), first(&placed, 5, 6));
+
+		// Uniform from -1 to 1, and another seed gives other grain
+		let values: Vec<f64> = (0..64 * 64).map(|index| first(&placed, index % 64, index / 64)).collect();
+		let deviation = (values.iter().map(|value| value * value).sum::<f64>() / values.len() as f64).sqrt();
+		assert!((deviation * 3_f64.sqrt() - 1.).abs() < 0.03, "{deviation}");
+		assert_ne!(first(&grain(1, DAffine2::IDENTITY), 0, 0), first(&placed, 0, 0));
+
+		// A pixel spanning four cells each way samples sixteen
+		assert_eq!(grain(0, DAffine2::from_scale(DVec2::splat(4.))).samples([0, 0], 0).map(|(_, count)| count), Some(16));
+	}
+
+	#[test]
+	fn noise_roughens_a_glows_opacity_by_its_amount_within_its_extent_at_any_zoom() {
+		// A glow 10 wide around content 40 wide, rendered at `pixels` across the content
+		let glowing = |noise: f64, pixels: u32| {
+			let glow = EffectOperation::OuterGlow {
+				color: Graphic::from(Color::BLACK),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Precise,
+				spread: 100.,
+				size: 10.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise,
+				jitter: 0.,
+				seed: 0,
+			};
+			let item = Item::new_from_element(Raster::new_cpu(Image::new(pixels, pixels, Color::WHITE)))
+				.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(40.)))
+				.with_attribute(ATTR_EFFECTS, Effects::from_operations([glow]));
+			evaluate_raster_effects(item).element().clone()
+		};
+		// The mean opacity of the glow's solid plateau, beside the content, and the clean and noisy renders
+		let plateau_mean = |pixels: u32| {
+			let (clean, noisy) = (glowing(0., pixels), glowing(50., pixels));
+			let width = clean.width as usize;
+			let margin = (width - pixels as usize) / 2;
+			let plateau: Vec<usize> = (0..clean.data.len())
+				.filter(|&index| clean.data[index].a() > 0.999 && (index % width < margin || index % width >= width - margin))
+				.collect();
+			let mean = plateau.iter().map(|&index| noisy.data[index].a() as f64).sum::<f64>() / plateau.len() as f64;
+			(mean, plateau.len(), clean, noisy)
+		};
+
+		// On the plateau, about half the pixels stay opaque and the rest fade evenly by up to half
+		let (mean, count, clean, noisy) = plateau_mean(40);
+		assert!(count > 500 && (mean - 0.875).abs() < 0.01, "{mean} over {count} pixels");
+		// Past the glow's reach, the noise adds nothing
+		assert!((0..clean.data.len()).filter(|&index| clean.data[index].a() == 0.).all(|index| noisy.data[index].a() == 0.));
+
+		// Zoomed out to four document pixels a pixel, each pixel averages its samples' opacities, keeping the same mean
+		let (mean, count, ..) = plateau_mean(10);
+		assert!(count > 40 && (mean - 0.875).abs() < 0.02, "zoomed out, {mean} over {count} pixels");
+	}
+
+	#[test]
+	fn an_inner_glows_grain_reaches_a_pixel_past_its_size_at_any_scale() {
+		// An inner glow 6 deep in content 40 wide, at `scale` pixels per document pixel, its noise as strong as can be
+		let glowing = |noise: f64, scale: u32| {
+			let glow = EffectOperation::InnerGlow {
+				color: Graphic::from(Color::BLACK),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Precise,
+				source: GlowSource::Edge,
+				choke: 0.,
+				size: 6.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise,
+				jitter: 0.,
+				seed: 0,
+			};
+			let mut item = Item::new_from_element(Raster::new_cpu(Image::new(40 * scale, 40 * scale, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(40.)));
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&glow));
+			evaluate_raster_effects(item).element().clone()
+		};
+
+		for scale in [1, 3] {
+			let (clean, noisy) = (glowing(0., scale), glowing(100., scale));
+			let width = clean.width as usize;
+			let margin = (width - 40 * scale as usize) / 2;
+			// How many pixels the grain changes in the middle of the column at a depth in document pixels from the left edge
+			let ring = |depth: usize| {
+				(10 * scale as usize..30 * scale as usize)
+					.filter(|&offset| {
+						let index = (margin + offset) * width + margin + depth * scale as usize + scale as usize / 2;
+						clean.data[index] != noisy.data[index]
+					})
+					.count()
+			};
+
+			// The ring a pixel past the size is grained, like within it, and the ring beyond isn't
+			assert!(ring(6) > 0 && ring(3) > 0, "scale {scale}: rings {} and {}", ring(3), ring(6));
+			assert_eq!(ring(7), 0, "scale {scale}: past the reach");
+		}
+	}
+
+	#[test]
+	fn a_jittered_glow_zoomed_far_out_matches_its_full_size_render_downsampled() {
+		use core_types::list::ATTR_GRADIENT_SPACE;
+		use vector_types::gradient::{GradientSpace, GradientStop};
+
+		// A full-strength glow from the center of content 512 wide, from black to white in gamma, with noise and jitter as strong as can be, at `pixels` across it
+		let stops = [(0., Color::BLACK), (1., Color::WHITE)].map(|(position, color)| GradientStop { position, midpoint: 0.5, color });
+		let paint = Graphic::from(Item::new_from_element(Gradient::new(stops)).with_attribute(ATTR_GRADIENT_SPACE, GradientSpace::RgbGamma));
+		let glowing = |pixels: u32| {
+			let glow = EffectOperation::InnerGlow {
+				color: paint.clone(),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Precise,
+				source: GlowSource::Center,
+				choke: 0.,
+				size: 4.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise: 100.,
+				jitter: 100.,
+				seed: 0,
+			};
+			let mut item = Item::new_from_element(Raster::new_cpu(Image::new(pixels, pixels, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(512.)));
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&glow));
+			let raster = evaluate_raster_effects(item).element().clone();
+			let margin = (raster.width - pixels) as usize / 2;
+			move |x: usize, y: usize| raster.data[(margin + y) * raster.width as usize + margin + x].to_gamma_srgb_channels()
+		};
+
+		// Each pixel 32 wide away from the content's edge, against the average of the 32 by 32 pixels at full size it spans
+		let (full, zoomed_out) = (glowing(512), glowing(16));
+		let (mut squared_differences, mut differences, mut count) = (0., 0., 0.);
+		for (x, y) in (1..15).flat_map(|y| (1..15).map(move |x| (x, y))) {
+			let downsampled = (0..32 * 32).map(|index| full(32 * x + index % 32, 32 * y + index / 32)[0] as f64).sum::<f64>() / (32 * 32) as f64;
+			let difference = zoomed_out(x, y)[0] as f64 - downsampled;
+			(squared_differences, differences, count) = (squared_differences + difference * difference, differences + difference, count + 1.);
+		}
+
+		// Both deviate from the grain's mean by as little, so they differ about as much as that, and on average not at all
+		let (deviation, mean) = ((squared_differences / count).sqrt() * 255., differences / count * 255.);
+		assert!(deviation < 6., "zoomed out, the gray deviates from the downsample by {deviation} levels");
+		assert!(mean.abs() < 1.5, "zoomed out, the gray is off by {mean} levels on average");
+	}
+
+	#[test]
+	fn noise_shows_an_outer_glow_of_a_transparent_gradient() {
+		use vector_types::gradient::GradientStop;
+
+		// A gradient transparent throughout, on a glow 10 wide around content 40 wide
+		let stops = [0., 1.].map(|position| GradientStop {
+			position,
+			midpoint: 0.5,
+			color: Color::RED.with_alpha(0.),
+		});
+		let glowing = |noise: f64| {
+			let glow = EffectOperation::OuterGlow {
+				color: Graphic::from(Gradient::new(stops)),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Precise,
+				spread: 100.,
+				size: 10.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise,
+				jitter: 0.,
+				seed: 0,
+			};
+			let item = Item::new_from_element(Raster::new_cpu(Image::new(40, 40, Color::WHITE)))
+				.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(40.)))
+				.with_attribute(ATTR_EFFECTS, Effects::from_operations([glow]));
+			evaluate_raster_effects(item).element().data.clone()
+		};
+
+		// The grain raises about half the glow's pixels into view, each in the gradient's color
+		let shown = |pixels: &[Color]| pixels.iter().filter(|pixel| pixel.a() > 0. && pixel.a() < 1.).copied().collect::<Vec<_>>();
+		let noisy = shown(&glowing(100.));
+		assert!(shown(&glowing(0.)).is_empty());
+		assert!(noisy.len() > 1000, "{} pixels show", noisy.len());
+		assert!(noisy.iter().all(|pixel| pixel.r() > 0.99 && pixel.g() < 0.01), "{:?}", noisy.first());
+	}
+
+	#[test]
 	fn an_inner_shadow_of_only_choke_shades_an_opaque_raster() {
 		use graphic_types::{Effect, stamp_effect};
 
@@ -1874,7 +2187,8 @@ mod tests {
 			blue: identity,
 			alpha: LevelsRecord { output_minimums: 50., ..identity },
 		}));
-		for adjustment in [Adjustment::MakeOpaque, raised_alpha] {
+		let make_opaque = Adjustment::MakeOpaque { strength: 100. };
+		for adjustment in [make_opaque.clone(), raised_alpha] {
 			let [empty, translucent, colored_without_alpha] = adjusted(std::slice::from_ref(&adjustment));
 			assert_eq!((empty, colored_without_alpha), ([0.; 4], [0.; 4]), "{adjustment:?}");
 			assert!(translucent[3] > 0.5, "{adjustment:?}");
@@ -1885,7 +2199,78 @@ mod tests {
 			alpha: TransferCurve::new(vec![DVec2::ZERO, DVec2::new(1., 0.)]),
 			..Default::default()
 		}));
-		assert_eq!(adjusted(&[emptied, Adjustment::MakeOpaque]), [[0.; 4]; 3]);
+		assert_eq!(adjusted(&[emptied, make_opaque]), [[0.; 4]; 3]);
+	}
+
+	/// Opaque content of `color` 24 pixels across at the `fill`, over shadows that it doesn't knock out, then printed as a color halftone of dots up to `radius` across.
+	/// Its shadows are an opaque black one exactly beneath it and, if `overlapping`, a translucent red one cast down and right over that.
+	fn halftone_over_shadows(color: Color, fill: f64, radius: f64, overlapping: bool) -> Item<Raster<CPU>> {
+		let shadow = |color: Color, distance: f64| EffectOperation::DropShadow {
+			color,
+			blend_mode: BlendMode::Normal,
+			angle: 135.,
+			distance,
+			spread: 0.,
+			size: 0.,
+			contour: Default::default(),
+			knockout: false,
+		};
+		let halftone = EffectOperation::ColorHalftone {
+			radius,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: DVec2::ZERO,
+			phase: 0.,
+		};
+
+		let mut item = Item::new_from_element(Raster::new_cpu(Image::new(24, 24, color)))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(24.)))
+			.with_attribute(ATTR_OPACITY_FILL, fill);
+		let red = overlapping.then(|| shadow(Color::from_rgbaf32_unchecked(1., 0., 0., 0.6), 9.));
+		for operation in [shadow(Color::BLACK, 0.)].into_iter().chain(red).chain([halftone]) {
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&operation));
+		}
+		item
+	}
+
+	#[test]
+	fn halftones_under_a_fill_print_the_colors_it_shows_over_what_lies_beneath() {
+		let premultiplied = |color: &Color| {
+			let [red, green, blue, alpha] = color.to_gamma_srgb_channels();
+			[red * alpha, green * alpha, blue * alpha, alpha]
+		};
+		let evaluated = |color: Color, fill: f64, radius: f64, overlapping: bool| evaluate_raster_effects(halftone_over_shadows(color, fill, radius, overlapping));
+		let evaluate = |color: Color, fill: f64, radius: f64, overlapping: bool| evaluated(color, fill, radius, overlapping).element().data.iter().map(premultiplied).collect::<Vec<_>>();
+		let assert_alike = |actual: Vec<[f32; 4]>, expected: Vec<[f32; 4]>, tolerance: f32, case: &str| {
+			for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+				let close = (0..4).all(|channel| (actual[channel] - expected[channel]).abs() < tolerance);
+				assert!(close, "{case}, pixel {index} shows {actual:?} rather than {expected:?}");
+			}
+		};
+
+		// Dots too close together to print, which show their tone, and dots that print
+		for radius in [1., 3.] {
+			// At no fill, the halftone prints the shadows alone, whatever color the content would have been
+			let (white, black) = (evaluate(Color::WHITE, 0., radius, true), evaluate(Color::BLACK, 0., radius, true));
+			assert_alike(white, black, 1e-5, &format!("at radius {radius} and no fill, under white content rather than black"));
+
+			// Over the opaque shadow, a partial fill prints the colors it shows there, as content of those colors would at full strength
+			let gray = |scale: f32| Color::from_gamma_srgb_channels(0.8 * scale, 0.6 * scale, 0.4 * scale, 1.);
+			let (faded, darker) = (evaluate(gray(1.), 0.5, radius, false), evaluate(gray(0.5), 1., radius, false));
+			assert_alike(faded, darker, 1e-3, &format!("at radius {radius}, gray at half fill rather than half as bright at full fill"));
+		}
+
+		// Where the tone shows, white content at no fill shows the opaque black shadow beneath it, and the red one over that where it overlaps
+		let toned = evaluated(Color::WHITE, 0., 1., true);
+		let (raster, placement) = (toned.element(), toned.attribute_cloned_or_default::<DAffine2>(ATTR_TRANSFORM));
+		let document_to_pixels = DAffine2::from_scale(DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse();
+		for ([x, y], expected) in [([2, 2], [0., 0., 0., 1.]), ([20, 20], [0.6, 0., 0., 1.])] {
+			let pixel = document_to_pixels.transform_point2(DVec2::new(x as f64 + 0.5, y as f64 + 0.5)).floor();
+			let actual = premultiplied(&raster.data[pixel.y as usize * raster.width as usize + pixel.x as usize]);
+			let close = (0..4).all(|channel| (actual[channel] - expected[channel]).abs() < 1e-3);
+			assert!(close, "content pixel ({x}, {y}) shows {actual:?} rather than {expected:?}");
+		}
 	}
 
 	#[test]
@@ -2028,6 +2413,45 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// The halftone of a raster `width` by `height` of `color`, placed at `scale` pixels per document unit, with dots up to `radius` across at 45 degrees and the content faded by `fill`.
+	fn halftone_of(color: Color, (width, height): (u32, u32), scale: f64, radius: f64, fill: f64) -> Vec<Color> {
+		let mut item = Item::new_from_element(Raster::new_cpu(Image::new(width, height, color)))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(width as f64, height as f64) / scale))
+			.with_attribute(ATTR_OPACITY_FILL, fill);
+		let halftone = EffectOperation::ColorHalftone {
+			radius,
+			red_angle: 45.,
+			green_angle: 45.,
+			blue_angle: 45.,
+			offset: DVec2::ZERO,
+			phase: 0.,
+		};
+		graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&halftone));
+		evaluate_raster_effects(item).element().data.clone()
+	}
+
+	#[test]
+	fn halftones_print_nothing_on_white_and_fade_by_the_fill() {
+		// White prints no ink, even with dot centers off the pixel grid, where an empty dot's edge ramp would otherwise darken a speck
+		let white = halftone_of(Color::WHITE, (52, 52), 1.3, 6., 1.);
+		assert!(white.iter().all(|color| color.to_gamma_srgb_channels().iter().all(|&channel| channel > 0.999)));
+
+		// The fill fades the printed dots rather than printing fainter ones
+		let gray = Color::from_gamma_srgb_channels(0.4, 0.5, 0.6, 1.);
+		let (full, faded) = (halftone_of(gray, (41, 41), 1., 6., 1.), halftone_of(gray, (41, 41), 1., 6., 0.5));
+		for (full, faded) in full.iter().zip(&faded) {
+			assert!((full.a() * 0.5 - faded.a()).abs() < 1e-5 && (full.r() - faded.r()).abs() < 1e-4, "{full:?} faded to {faded:?}");
+		}
+	}
+
+	#[test]
+	fn halftones_too_fine_to_print_show_their_tone() {
+		// Dots a fraction of a pixel apart print the tone they average to, which for opaque content is the content
+		let gray = Color::from_gamma_srgb_channels(0.4, 0.5, 0.6, 1.);
+		let toned = halftone_of(gray, (64, 64), 1., 0.5, 1.);
+		assert!(toned.iter().all(|color| (color.r() - gray.r()).abs() < 1e-5 && (color.b() - gray.b()).abs() < 1e-5));
 	}
 
 	#[test]

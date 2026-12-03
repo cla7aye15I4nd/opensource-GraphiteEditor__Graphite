@@ -289,9 +289,12 @@ pub fn is_pixel_filter(operation: &EffectOperation) -> bool {
 		| EffectOperation::Pinch { .. }
 		| EffectOperation::Spherize { .. }
 		| EffectOperation::PolarCoordinates { .. }
+		| EffectOperation::Warp { .. }
 		| EffectOperation::Ripple { .. }
 		| EffectOperation::Wave { .. }
 		| EffectOperation::Displace { .. }
+		| EffectOperation::Pixelate { .. }
+		| EffectOperation::ColorHalftone { .. }
 		| EffectOperation::Mask { .. }
 		| EffectOperation::Feather { .. } => true,
 		operation if crate::filters::is_filter(operation) => true,
@@ -397,9 +400,12 @@ fn pieces(index: usize, operation: &EffectOperation) -> Vec<(EffectPiece, BlendM
 		| EffectOperation::Pinch { .. }
 		| EffectOperation::Spherize { .. }
 		| EffectOperation::PolarCoordinates { .. }
+		| EffectOperation::Warp { .. }
 		| EffectOperation::Ripple { .. }
 		| EffectOperation::Wave { .. }
 		| EffectOperation::Displace { .. }
+		| EffectOperation::Pixelate { .. }
+		| EffectOperation::ColorHalftone { .. }
 		| EffectOperation::Mask { .. }
 		| EffectOperation::Feather { .. }
 		| EffectOperation::ConvolutionKernel { .. }
@@ -634,6 +640,13 @@ mod tests {
 		let layers = EffectLayers::plan(&effects, BlendMode::Normal, 0.5, true);
 		assert_eq!(layers.flattened, 0);
 		assert_eq!(parts(&layers), [[Some((0, 0, PiecePlace::Beneath)), None, Some((2, 0, PiecePlace::Within))]]);
+
+		// Making the content opaque at no strength leaves the multiplying shadow before it blending with what lies beneath, which any strength flattens
+		let make_opaque = |strength| Effects::from_operations([drop_shadow(RED, BlendMode::Multiply), EffectOperation::Adjustment(Adjustment::MakeOpaque { strength })]);
+		let layers = EffectLayers::plan(&make_opaque(0.), BlendMode::Normal, 1., true);
+		assert_eq!(layers.flattened, 0);
+		assert_eq!(modes(&layers), [BlendMode::Multiply, BlendMode::Normal]);
+		assert_eq!(EffectLayers::plan(&make_opaque(1.), BlendMode::Normal, 1., true).flattened, 2);
 	}
 
 	fn mask() -> EffectOperation {

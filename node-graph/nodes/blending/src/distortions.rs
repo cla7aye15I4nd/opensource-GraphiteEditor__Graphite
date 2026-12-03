@@ -3,7 +3,7 @@ use core_types::{ATTR_TRANSFORM, Color, Ctx};
 use glam::{DAffine2, DVec2};
 use graphic_types::raster_types::{CPU, GPU, Raster};
 use graphic_types::resampling::MAX_WAVE_GENERATORS;
-use graphic_types::{DisplaceMode, Effect, EffectOperation, Generator, Graphic, RadialBlurMethod, Vector, WaveType, linked_to_content, stamp_effect};
+use graphic_types::{DisplaceMode, Effect, EffectOperation, Generator, Graphic, RadialBlurMethod, Vector, WarpStyle, WaveType, linked_to_content, stamp_effect};
 use vector_types::{Gradient, GradientSpread};
 
 /// Smears the input graphics along a line, as if they moved while being captured.
@@ -193,6 +193,54 @@ fn polar_coordinates<T>(
 	content
 }
 
+/// Bends the input graphics within a box into a preset shape, like an arc, a flag, or a fish, clearing everything outside the bent box.
+#[node_macro::node(category("Raster: Filter"))]
+#[allow(clippy::too_many_arguments)]
+fn warp<T>(
+	_: impl Ctx,
+	/// The content to bend.
+	#[implementations(Graphic, Vector, Raster<CPU>, Raster<GPU>, Color, Gradient, String, Generator)]
+	content: Item<T>,
+	/// The shape the box bends into.
+	style: Item<WarpStyle>,
+	/// Bends the box's left and right edges instead of its top and bottom.
+	vertical: Item<bool>,
+	/// How strongly the shape bends the box, the other way when negative.
+	#[unit("%")]
+	#[range]
+	#[hard(-100..100)]
+	#[default(50.)]
+	bend: Item<f64>,
+	/// How much taller the box's right side grows than its left, or the left than the right when negative, as if turned away in perspective.
+	#[unit("%")]
+	#[range]
+	#[hard(-100..100)]
+	horizontal_distortion: Item<f64>,
+	/// How much wider the box's bottom grows than its top, or the top than the bottom when negative, as if tipped away in perspective.
+	#[unit("%")]
+	#[range]
+	#[hard(-100..100)]
+	vertical_distortion: Item<f64>,
+	/// Places the box the content bends within, measured from the origin of the content's local coordinate space. By default, it's a square 500 px across centered at (250, 250).
+	#[unit(" px")]
+	#[default(250., 250., 500., 500.)]
+	transform: Item<DAffine2>,
+) -> Item<T> {
+	let mut content = content;
+	stamp_effect(
+		&mut content,
+		Effect::new(&EffectOperation::Warp {
+			style: *style.element(),
+			bend: *bend.element(),
+			horizontal_distortion: *horizontal_distortion.element(),
+			vertical_distortion: *vertical_distortion.element(),
+			vertical: *vertical.element(),
+			transform: *transform.element(),
+		}),
+	);
+	content
+}
+
 /// Moves the input graphics by crossing ripples, like the surface of a pond.
 #[node_macro::node(category("Raster: Filter"))]
 fn ripple<T>(
@@ -370,6 +418,92 @@ fn displace<T>(
 			y_displacement,
 			offset: *offset.element(),
 			edge_mode: *edge_mode.element(),
+		}),
+	);
+	content
+}
+
+/// Breaks the input graphics into a grid of square cells, each filled with the average color of the content within it.
+#[node_macro::node(category("Raster: Filter"))]
+fn pixelate<T>(
+	_: impl Ctx,
+	/// The content to break into cells.
+	#[implementations(Graphic, Vector, Raster<CPU>, Raster<GPU>, Color, Gradient, String, Generator)]
+	content: Item<T>,
+	/// How wide and tall each cell is. The content's edges cut short the cells they cross.
+	#[unit(" px")]
+	#[range]
+	#[hard(0..)]
+	#[soft(2..200)]
+	#[default(10.)]
+	cell_size: Item<f64>,
+	/// Where a corner of the grid of cells lies, measured from the content's origin.
+	#[unit(" px")]
+	offset: Item<DVec2>,
+) -> Item<T> {
+	let mut content = content;
+	stamp_effect(
+		&mut content,
+		Effect::new(&EffectOperation::Pixelate {
+			cell_size: *cell_size.element(),
+			offset: *offset.element(),
+		}),
+	);
+	content
+}
+
+/// Prints each color channel of the input graphics as dots of ink on a white ground, each channel on its own turned screen of dots, larger where the channel is darker.
+#[node_macro::node(category("Raster: Filter"))]
+#[allow(clippy::too_many_arguments)]
+fn color_halftone<T>(
+	_: impl Ctx,
+	/// The content to print.
+	#[implementations(Graphic, Vector, Raster<CPU>, Raster<GPU>, Color, Gradient, String, Generator)]
+	content: Item<T>,
+	/// The radius of a dot where its channel is black, which fills its cell. Each channel's dots lie this times √2 apart.
+	#[unit(" px")]
+	#[range]
+	#[hard(0..)]
+	#[soft(4..127)]
+	#[default(8.)]
+	radius: Item<f64>,
+	/// How far clockwise the red channel's screen of dots turns.
+	#[unit("°")]
+	#[range]
+	#[soft(-180..180)]
+	#[default(108.)]
+	red_angle: Item<f64>,
+	/// How far clockwise the green channel's screen of dots turns.
+	#[unit("°")]
+	#[range]
+	#[soft(-180..180)]
+	#[default(162.)]
+	green_angle: Item<f64>,
+	/// How far clockwise the blue channel's screen of dots turns.
+	#[unit("°")]
+	#[range]
+	#[soft(-180..180)]
+	#[default(90.)]
+	blue_angle: Item<f64>,
+	/// The point each channel's screen of dots turns about, measured from the content's origin.
+	#[unit(" px")]
+	offset: Item<DVec2>,
+	/// How far each channel's screen of dots slides along both of its axes, as a share of the spacing between dots. At 0%, each screen has a dot at the Offset.
+	#[unit("%")]
+	#[range]
+	#[soft(0..100)]
+	phase: Item<f64>,
+) -> Item<T> {
+	let mut content = content;
+	stamp_effect(
+		&mut content,
+		Effect::new(&EffectOperation::ColorHalftone {
+			radius: *radius.element(),
+			red_angle: *red_angle.element(),
+			green_angle: *green_angle.element(),
+			blue_angle: *blue_angle.element(),
+			offset: *offset.element(),
+			phase: *phase.element(),
 		}),
 	);
 	content

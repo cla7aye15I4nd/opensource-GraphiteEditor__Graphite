@@ -30,7 +30,7 @@ use graphic_types::filters::is_random_field_filter;
 use graphic_types::generator::GeneratorPattern;
 use graphic_types::masks::{MaskMode, masked_radius_blur_levels};
 use graphic_types::raster_types::{CPU, GPU, Raster};
-use graphic_types::resampling::{EffectFrame, FrameWarp, frame_of_bounds};
+use graphic_types::resampling::{EffectFrame, frame_of_bounds};
 use graphic_types::vector_types::gradient::{Gradient, GradientForm};
 use graphic_types::vector_types::vector::click_target::{ClickTarget, FreePoint, TargetPath};
 use graphic_types::vector_types::vector::misc::dvec2_to_point;
@@ -1120,16 +1120,19 @@ fn finish_deferred_markup(
 fn svg_expresses(operation: &EffectOperation) -> bool {
 	match operation {
 		EffectOperation::Adjustment(adjustment) => svg_expresses_adjustment(adjustment),
-		// Browsers displace with nearest-neighbor sampling, which can't match the GPU's interpolation, and no primitive blurs along a line or arc
+		// No primitive resamples as the GPU does: browsers displace with nearest-neighbor sampling, and nothing blurs along a line or averages a cell
 		EffectOperation::MotionBlur { .. }
 		| EffectOperation::RadialBlur { .. }
 		| EffectOperation::Twirl { .. }
 		| EffectOperation::Pinch { .. }
 		| EffectOperation::Spherize { .. }
 		| EffectOperation::PolarCoordinates { .. }
+		| EffectOperation::Warp { .. }
 		| EffectOperation::Ripple { .. }
 		| EffectOperation::Wave { .. }
-		| EffectOperation::Displace { .. } => false,
+		| EffectOperation::Displace { .. }
+		| EffectOperation::Pixelate { .. }
+		| EffectOperation::ColorHalftone { .. } => false,
 		_ => true,
 	}
 }
@@ -1600,10 +1603,10 @@ fn write_svg_effects_filter_on_lattice(
 		.iter()
 		.any(|part| matches!(part, LayerPart::Piece(piece) if piece.place == PiecePlace::IntoContent { over: true }));
 
-	// A glow's solid color tints its maps, a gradient's maps come tinted (so it has no color), and a fill that paints nothing has neither
-	let glow_color = |paint: &Graphic| match GlowFill::of(paint)? {
+	// A glow's solid color tints its maps, a gradient's maps come tinted (so it has no color), and a fill that paints nothing (even with the glow's `noise`) has neither
+	let glow_color = |paint: &Graphic, noise: f64| match GlowFill::of(paint)? {
 		GlowFill::Solid(color) => Some(Some(color)),
-		fill => (!fill.is_invisible()).then_some(None),
+		fill => (!fill.is_invisible(noise)).then_some(None),
 	};
 
 	// The coverage planes that the GPU works out for an effect, each shading within the content or beneath it, in a color (or none, for a map already tinted) mixed by a blend mode
@@ -1676,7 +1679,7 @@ fn write_svg_effects_filter_on_lattice(
 				let luminance = match paint_markup {
 					Some(markup) => {
 						let image = primitives.paint_image(markup, region);
-						primitives.mask_coverage(&image, MaskMode::Luminance)
+						primitives.mask_coverage(&image, MaskMode::LuminanceSvg)
 					}
 					None => primitives.map(map_capture(0)),
 				};
@@ -1688,11 +1691,11 @@ fn write_svg_effects_filter_on_lattice(
 			}
 			EffectOperation::DropShadow { color, .. } => shade(BENEATH, Some(color), BlendMode::Normal),
 			EffectOperation::InnerShadow { color, blend_mode, .. } | EffectOperation::Satin { color, blend_mode, .. } => shade(WITHIN, Some(color), blend_mode),
-			EffectOperation::OuterGlow { color, .. } => match glow_color(&color) {
+			EffectOperation::OuterGlow { color, noise, .. } => match glow_color(&color, noise) {
 				Some(color) => shade(BENEATH, color, BlendMode::Normal),
 				None => continue,
 			},
-			EffectOperation::InnerGlow { color, blend_mode, .. } => match glow_color(&color) {
+			EffectOperation::InnerGlow { color, blend_mode, noise, .. } => match glow_color(&color, noise) {
 				Some(color) => shade(WITHIN, color, blend_mode),
 				None => continue,
 			},
@@ -1874,9 +1877,12 @@ fn write_svg_effects_filter_on_lattice(
 			| EffectOperation::Pinch { .. }
 			| EffectOperation::Spherize { .. }
 			| EffectOperation::PolarCoordinates { .. }
+			| EffectOperation::Warp { .. }
 			| EffectOperation::Ripple { .. }
 			| EffectOperation::Wave { .. }
-			| EffectOperation::Displace { .. } => continue,
+			| EffectOperation::Displace { .. }
+			| EffectOperation::Pixelate { .. }
+			| EffectOperation::ColorHalftone { .. } => continue,
 		};
 
 		for (plane, within, color, blend_mode) in planes {
@@ -5199,7 +5205,7 @@ fn changes_endless_content_in_view(effects: &Effects) -> bool {
 
 /// Whether any of the effects is a warp that changes something, which it does within its frame even to endless content.
 fn warps_change_endless_content(effects: &Effects) -> bool {
-	effects.operations().any(|operation| FrameWarp::of(&operation).is_some() && !operation.changes_nothing())
+	effects.operations().any(|operation| operation.is_warp() && !operation.changes_nothing())
 }
 
 /// The area in view in the current user space, grown past it by how far the `effects` and the groups around them read, for endless content that its filters or warps change there, if it has any.
@@ -6822,6 +6828,33 @@ mod tests {
 	}
 
 	#[test]
+	fn svg_effects_filters_map_glows_of_a_transparent_gradient_only_with_noise() {
+		use graphic_types::{EffectKind, EffectOperation};
+		use vector_types::GradientStop;
+
+		// The planes of the maps the GPU renders for a glow of a gradient transparent throughout, roughened by `noise`
+		let planes = |kind, noise| {
+			let stops = [0., 1.].map(|position| GradientStop {
+				position,
+				midpoint: 0.5,
+				color: Color::RED.with_alpha(0.),
+			});
+			let mut glow = EffectOperation::default_for(kind);
+			if let EffectOperation::OuterGlow { color, noise: amount, .. } | EffectOperation::InnerGlow { color, noise: amount, .. } = &mut glow {
+				(*color, *amount) = (Graphic::from(Gradient::new(stops)), noise);
+			}
+			let filters = write_filters(&mut String::new(), &Effects::from_operations([glow]), 1., [DVec2::ZERO, DVec2::splat(10.)], 0, &[]);
+			filters.iter().flat_map(|filter| filter.maps.iter().map(|map| map.capture.plane)).collect::<Vec<_>>()
+		};
+
+		// The noise's grain raises the gradient's alpha where nothing else does
+		for kind in [EffectKind::OuterGlow, EffectKind::InnerGlow] {
+			assert!(planes(kind, 0.).is_empty(), "{kind:?} without noise");
+			assert_eq!(planes(kind, 100.), [0], "{kind:?} with noise");
+		}
+	}
+
+	#[test]
 	fn svg_effects_filters_express_adjustments_where_svg_can() {
 		use graphic_types::adjustment::DesaturateMethod;
 		use graphic_types::{Adjustment, EffectOperation};
@@ -6837,9 +6870,14 @@ mod tests {
 		assert!(invert.contains(r#"<feComponentTransfer in="SourceGraphic" color-interpolation-filters="sRGB""#), "{invert}");
 		assert!(invert.contains(r#"<feFuncR type="table" tableValues="1.0000 0.9961"#), "{invert}");
 
-		// Making the content opaque leaves the empty space around it empty
-		let make_opaque = filter(Adjustment::MakeOpaque);
-		assert!(make_opaque.contains(r#"<feFuncA type="table" tableValues="0.0000 1.0000"#), "{make_opaque}");
+		// Making the content opaque leaves the empty space around it empty, a partial strength lifts alpha partway, and none is left out for changing nothing
+		let make_opaque = |strength| filter(Adjustment::MakeOpaque { strength });
+		let full = make_opaque(100.);
+		assert!(full.contains(r#"<feFuncA type="table" tableValues="0.0000 1.0000"#), "{full}");
+		let half = make_opaque(50.);
+		assert!(half.contains(r#"<feFuncA type="table" tableValues="0.0000 0.5020 0.5039"#), "{half}");
+		let none = make_opaque(0.);
+		assert!(!none.contains("feComponentTransfer"), "{none}");
 
 		// A luma in linear light is a matrix there
 		let desaturate = filter(Adjustment::Desaturate {
@@ -6864,7 +6902,7 @@ mod tests {
 		// A hidden color under full transparency, which only the CPU's straight colors keep for Make Opaque to reveal
 		let hidden = Color::from_rgbaf32_unchecked(0.8, 0.4, 0.2, 0.);
 		let mut item = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, hidden)));
-		stamp_effect(&mut item, Effect::new(&EffectOperation::Adjustment(Adjustment::MakeOpaque)));
+		stamp_effect(&mut item, Effect::new(&EffectOperation::Adjustment(Adjustment::MakeOpaque { strength: 100. })));
 		stamp_effect(&mut item, Effect::new(&EffectOperation::Adjustment(Adjustment::Invert)));
 
 		let mut scene = VelloSceneBuilder::new(16, 16, kurbo::Affine::IDENTITY, 4096);
@@ -7124,6 +7162,30 @@ mod tests {
 	}
 
 	#[test]
+	fn vello_groups_turned_past_their_nested_effects_carry_them_through_effects_relative_to_their_extent() {
+		use kurbo::Shape;
+
+		// A circle of radius 50 casting a shadow 5 past it, in a group turned 10 degrees, which puts its frame's corners 57.9 from the center along each axis, past the shadow
+		let mut circle = Vector::item_from_bezpath(&kurbo::Circle::new((0., 0.), 50.).to_path(0.1));
+		circle.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+		circle.set_attribute(ATTR_EFFECTS, Effects::from_operations([drop_shadow(0., 4., 0.)]));
+		let mut group = Item::new_from_element(Graphic::VectorList(List::new_from_item(circle)));
+		group.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(200.)) * DAffine2::from_angle(10_f64.to_radians()));
+		let pixelate = graphic_types::EffectOperation::Pixelate { cell_size: 20., offset: DVec2::ZERO };
+		group.set_attribute(ATTR_EFFECTS, Effects::from_operations([pixelate]));
+
+		// Pixelate's cells holding the shadow reach a cell's diagonal past the frame, so its region covers that far past the frame's 116 across
+		let mut region_sizes = RegionSizes(Vec::new());
+		let mut scene = VelloSceneBuilder::new(400, 400, kurbo::Affine::IDENTITY, 4096).with_effects_renderer(&mut region_sizes);
+		List::new_from_item(group).render_to_vello(&mut scene, DAffine2::IDENTITY, &RenderParams::default());
+		drop(scene);
+		let [size] = region_sizes.0[..] else {
+			panic!("expected the group's region, got {:?}", region_sizes.0)
+		};
+		assert!(size.x as f64 >= 115.8 + 2. * 20. * std::f64::consts::SQRT_2, "{size}");
+	}
+
+	#[test]
 	fn svg_images_of_effects_relative_to_the_extent_reach_by_the_contents_size_in_the_document() {
 		// A zoom blur, which no filter expresses, toward the middle of a square 10 across in a group scaled 2 times, so it's 20 across in the document
 		let zoom = graphic_types::EffectOperation::RadialBlur {
@@ -7188,6 +7250,113 @@ mod tests {
 		List::new_from_item(line).render_to_vello(&mut scene, DAffine2::IDENTITY, &RenderParams::default());
 		drop(scene);
 		assert_eq!(region_sizes.0.len(), 1, "the line is culled");
+	}
+
+	/// Records where in the document each effects group's region a Vello scene renders begins, drawing nothing.
+	/// Its far corner isn't recorded, since a region's texture rounds its size up.
+	struct RegionOrigins(Vec<DVec2>);
+
+	impl crate::vello_scene_builder::EffectsRenderer for RegionOrigins {
+		fn renders_effects(&self) -> bool {
+			true
+		}
+
+		fn render_effects(
+			&mut self,
+			_: glam::UVec2,
+			view: kurbo::Affine,
+			_: &Effects,
+			_: &EffectLayers,
+			_: f32,
+			_: f32,
+			_: DAffine2,
+			_: Option<graphic_types::resampling::EffectFrame>,
+			_: Option<graphic_types::effects::EffectCapture>,
+			_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
+			_: &mut dyn FnMut(&mut VelloSceneBuilder),
+		) -> Vec<(wgpu::Texture, BlendMode)> {
+			let origin = view.inverse() * kurbo::Point::ZERO;
+			self.0.push(DVec2::new(origin.x, origin.y));
+			Vec::new()
+		}
+	}
+
+	#[test]
+	fn vello_regions_of_warped_groups_hold_what_their_children_paint_past_them() {
+		use graphic_types::WarpStyle;
+		use kurbo::Shape;
+
+		// A group bent within a square on the rectangle it holds, whose shadow paints past the rectangle and outside the square, where it stays
+		let size = DVec2::new(400., 200.);
+		let shadow = drop_shadow(0., 0., 20.);
+		let mut rectangle = Vector::item_from_bezpath(&kurbo::Rect::new(0., 0., size.x, size.y).to_path(0.1));
+		rectangle.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+		rectangle.set_attribute(ATTR_EFFECTS, Effects::from_operations([shadow.clone()]));
+		let placement = DAffine2::from_translation(DVec2::splat(300.));
+
+		for style in [WarpStyle::Flag, WarpStyle::Arc, WarpStyle::Twist] {
+			let warp = warp_effect(style, 50., square_on(DAffine2::from_scale(size)));
+			let mut group = Item::new_from_element(Graphic::VectorList(List::new_from_item(rectangle.clone())));
+			group.set_attribute(ATTR_TRANSFORM, placement);
+			group.set_attribute(ATTR_EFFECTS, Effects::from_operations([warp.clone()]));
+
+			let mut region_origins = RegionOrigins(Vec::new());
+			let mut scene = VelloSceneBuilder::new(1200, 1000, kurbo::Affine::IDENTITY, 4096).with_effects_renderer(&mut region_origins);
+			List::new_from_item(group).render_to_vello(&mut scene, DAffine2::IDENTITY, &RenderParams::default());
+			drop(scene);
+
+			let [origin] = region_origins.0[..] else {
+				panic!("expected the group's region, got {:?}", region_origins.0)
+			};
+			let [patch_min, _] = warp_patch_box(&warp, placement, |_| true);
+			let shadow_min = placement.translation - shadow.reach();
+			assert!(
+				origin.cmple(patch_min).all() && origin.cmple(shadow_min).all(),
+				"{style:?} bends to {patch_min} and the shadow reaches {shadow_min}, past the region from {origin}"
+			);
+		}
+	}
+
+	#[test]
+	fn vello_keeps_a_vector_with_a_warp_reaching_into_a_tilted_canvas() {
+		use graphic_types::WarpStyle;
+		use kurbo::Shape;
+
+		// A rise with both distortions within a square on the rectangle, which reaches past a corner of the square on both sides there, which a tilted canvas turns off the view's axes
+		let size = DVec2::new(200., 100.);
+		let warp = graphic_types::EffectOperation::Warp {
+			style: WarpStyle::Rise,
+			bend: -50.,
+			horizontal_distortion: 50.,
+			vertical_distortion: 50.,
+			vertical: false,
+			transform: square_on(DAffine2::from_scale(size)),
+		};
+		let mut rectangle = Vector::item_from_bezpath(&kurbo::Rect::new(0., 0., size.x, size.y).to_path(0.1));
+		rectangle.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+		rectangle.set_attribute(ATTR_EFFECTS, Effects::from_operations([warp.clone()]));
+
+		let extent = 1000.;
+		for degrees in [30_f64, -30., 45., 135.] {
+			let turn = DAffine2::from_angle(degrees.to_radians());
+			let [min, max] = warp_patch_box(&warp, turn, |_| true);
+			let middle = (min + max) / 2.;
+
+			// The bent square reaching 6 pixels into the view past each of its edges, so it's drawn through its effects group rather than culled
+			for shift in [
+				DVec2::new(6. - max.x, extent / 2. - middle.y),
+				DVec2::new(extent / 2. - middle.x, 6. - max.y),
+				DVec2::new(extent - 6. - min.x, extent / 2. - middle.y),
+				DVec2::new(extent / 2. - middle.x, extent - 6. - min.y),
+			] {
+				let view = kurbo::Affine::new((DAffine2::from_translation(shift) * turn).to_cols_array());
+				let mut region_origins = RegionOrigins(Vec::new());
+				let mut scene = VelloSceneBuilder::new(extent as u16, extent as u16, view, 4096).with_effects_renderer(&mut region_origins);
+				List::new_from_item(rectangle.clone()).render_to_vello(&mut scene, DAffine2::IDENTITY, &RenderParams::default());
+				drop(scene);
+				assert_eq!(region_origins.0.len(), 1, "tilted {degrees} degrees and shifted by {shift}, the rectangle is culled");
+			}
+		}
 	}
 
 	#[test]
@@ -7970,6 +8139,235 @@ mod tests {
 		);
 	}
 
+	fn warp_effect(style: graphic_types::WarpStyle, bend: f64, transform: DAffine2) -> graphic_types::EffectOperation {
+		graphic_types::EffectOperation::Warp {
+			style,
+			bend,
+			horizontal_distortion: 0.,
+			vertical_distortion: 0.,
+			vertical: false,
+			transform,
+		}
+	}
+
+	/// The transform placing a Warp's square on the unit square that `placement` places, as on the frame of content it places.
+	fn square_on(placement: DAffine2) -> DAffine2 {
+		placement * DAffine2::from_translation(DVec2::splat(0.5))
+	}
+
+	/// The box of where the Warp `effect` bends the points (u, v) of its square that `within` takes, sampled densely, in a space that `space` maps its effect space into.
+	fn warp_patch_box(effect: &graphic_types::EffectOperation, space: DAffine2, within: impl Fn(DVec2) -> bool) -> [DVec2; 2] {
+		let (warp, transform) = graphic_types::resampling::warp_of(effect).unwrap();
+		let placement = transform * DAffine2::from_translation(DVec2::splat(-0.5));
+		let mesh = warp.mesh(DVec2::new(placement.matrix2.x_axis.length(), placement.matrix2.y_axis.length()));
+		(0..201 * 201)
+			.map(|index| DVec2::new((index % 201) as f64, (index / 201) as f64) / 200.)
+			.filter(|&uv| within(uv))
+			.map(|uv| (space * placement).transform_point2(mesh.point(uv)))
+			.fold([DVec2::INFINITY, DVec2::NEG_INFINITY], |[min, max], point| [min.min(point), max.max(point)])
+	}
+
+	/// The bounds of the images deferred to the GPU when `list` renders to SVG, in the user spaces their markup is drawn in.
+	fn deferred_image_bounds(list: List<Graphic>) -> Vec<[DVec2; 2]> {
+		let mut render = SvgRender::new();
+		let render_params = RenderParams {
+			for_export: true,
+			..Default::default()
+		};
+		list.render_svg(&mut render, &render_params);
+		render.deferred_images.iter().map(|deferred| deferred.bounds).collect()
+	}
+
+	#[test]
+	fn deferred_images_of_warped_groups_hold_what_their_children_paint_past_them() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, WarpStyle, stamp_effect};
+
+		// A group bent within a square on the image it holds, which a blur spreads past its edges and the square, where it stays
+		let size = DVec2::new(400., 200.);
+		let blur = EffectOperation::Blur {
+			radius_mask: Default::default(),
+			radius: 5.,
+			box_blur: false,
+			gamma: false,
+		};
+		let nested = Effects::from_operations([blur.clone()]).reach_around(DAffine2::IDENTITY, [DVec2::ZERO, size], 0.).max_element();
+		for style in [WarpStyle::Flag, WarpStyle::Arc, WarpStyle::Rise, WarpStyle::Twist] {
+			let warp = warp_effect(style, 50., square_on(DAffine2::from_scale(size)));
+			let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size));
+			stamp_effect(&mut image, Effect::new(&blur));
+			let mut group = Item::new_from_element(Graphic::RasterCPU(Box::new(image)));
+			stamp_effect(&mut group, Effect::new(&warp));
+
+			let [bounds] = deferred_image_bounds(List::new_from_item(group))[..] else {
+				panic!("expected one deferred image")
+			};
+			let [patch_min, patch_max] = warp_patch_box(&warp, DAffine2::IDENTITY, |_| true);
+			let [painted_min, painted_max] = [patch_min.min(DVec2::splat(-nested)), patch_max.max(size + nested)];
+			assert!(
+				bounds[0].cmple(painted_min).all() && bounds[1].cmpge(painted_max).all(),
+				"{style:?} paints from {painted_min} to {painted_max}, past the image's {bounds:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn deferred_images_of_warped_items_in_turned_groups_hold_their_whole_bend() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+		// An image bent within a square on it inside a group turned by the angle, with its markup drawn upright in the group's space
+		for (style, size) in [
+			(WarpStyle::Arc, DVec2::new(400., 200.)),
+			(WarpStyle::ArcUpper, DVec2::new(400., 100.)),
+			(WarpStyle::Rise, DVec2::new(400., 200.)),
+		] {
+			for degrees in [0_f64, 30., 45., 90.] {
+				let warp = warp_effect(style, 50., square_on(DAffine2::from_scale(size)));
+				let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size));
+				stamp_effect(&mut image, Effect::new(&warp));
+				let group = Item::new_from_element(Graphic::RasterCPU(Box::new(image))).with_attribute(ATTR_TRANSFORM, DAffine2::from_angle(degrees.to_radians()));
+
+				let [bounds] = deferred_image_bounds(List::new_from_item(group))[..] else {
+					panic!("expected one deferred image")
+				};
+				let patch = warp_patch_box(&warp, DAffine2::IDENTITY, |_| true);
+				assert!(
+					bounds[0].cmple(patch[0]).all() && bounds[1].cmpge(patch[1]).all(),
+					"{style:?} turned {degrees} degrees bends to {patch:?}, past the image's {bounds:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn layers_grow_by_how_far_their_turned_leaves_bend() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+		// A layer holding an image turned by the angle, bent within a square on it, which turns with it in the effect space
+		let cases = [
+			(WarpStyle::Rise, DVec2::new(100., 400.)),
+			(WarpStyle::Arc, DVec2::new(100., 400.)),
+			(WarpStyle::Flag, DVec2::new(100., 400.)),
+			(WarpStyle::ArcUpper, DVec2::new(400., 100.)),
+		];
+		for (style, size) in cases {
+			for degrees in [0_f64, 30., 90., 180.] {
+				let placement = DAffine2::from_angle(degrees.to_radians()) * DAffine2::from_scale(size);
+				let warp = warp_effect(style, 50., square_on(placement));
+				let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, placement);
+				stamp_effect(&mut image, Effect::new(&warp));
+				let layer = Item::new_from_element(Graphic::RasterCPU(Box::new(image)));
+
+				let RenderBoundingBox::Rectangle(bounds) = graphic_list_painted_bounds(&List::new_from_item(layer), true) else {
+					panic!("expected bounds")
+				};
+				let patch = warp_patch_box(&warp, DAffine2::IDENTITY, |_| true);
+				assert!(
+					bounds[0].cmple(patch[0]).all() && bounds[1].cmpge(patch[1]).all(),
+					"{style:?} turned {degrees} degrees bends to {patch:?}, past the layer's {bounds:?}"
+				);
+			}
+		}
+
+		// An ellipse doesn't fill its square, so turned off its axes, its bounds hold less than its square's
+		use kurbo::Shape;
+		let size = DVec2::new(400., 100.);
+		let ellipse = kurbo::Ellipse::new((size.x / 2., size.y / 2.), (size.x / 2., size.y / 2.), 0.).to_path(0.01);
+		for (style, bend) in [(WarpStyle::Inflate, 50.), (WarpStyle::Arch, 50.), (WarpStyle::ArcUpper, 50.), (WarpStyle::Squeeze, -50.)] {
+			for degrees in [30_f64, 45.] {
+				let placement = DAffine2::from_angle(degrees.to_radians());
+				let warp = warp_effect(style, bend, square_on(placement * DAffine2::from_scale(size)));
+				let mut shape = Vector::item_from_bezpath(&ellipse);
+				shape.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+				shape.set_attribute(ATTR_TRANSFORM, placement);
+				stamp_effect(&mut shape, Effect::new(&warp));
+				let layer = Item::new_from_element(Graphic::Vector(Box::new(shape)));
+
+				let RenderBoundingBox::Rectangle(bounds) = graphic_list_painted_bounds(&List::new_from_item(layer), true) else {
+					panic!("expected bounds")
+				};
+				let patch = warp_patch_box(&warp, DAffine2::IDENTITY, |uv| (uv - 0.5).length() <= 0.5);
+				assert!(
+					bounds[0].cmple(patch[0]).all() && bounds[1].cmpge(patch[1]).all(),
+					"{style:?} on an ellipse turned {degrees} degrees bends to {patch:?}, past the layer's {bounds:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn layers_grow_by_how_far_their_bent_leaves_stretch() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+		// An image bent within a square on it while square, then stretched four times as wide, as a transform after the warp does
+		let square = DVec2::splat(100.);
+		let warp = warp_effect(WarpStyle::Arc, 50., square_on(DAffine2::from_scale(square)));
+		let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(square));
+		stamp_effect(&mut image, Effect::new(&warp));
+		image.set_attribute(ATTR_TRANSFORM, DAffine2::from_scale(square * DVec2::new(4., 1.)));
+		let layer = Item::new_from_element(Graphic::RasterCPU(Box::new(image)));
+
+		let RenderBoundingBox::Rectangle(bounds) = graphic_list_painted_bounds(&List::new_from_item(layer), true) else {
+			panic!("expected bounds")
+		};
+
+		// The square's arcs, stretched with it
+		let patch = warp_patch_box(&warp, DAffine2::from_scale(DVec2::new(4., 1.)), |_| true);
+		assert!(
+			bounds[0].cmple(patch[0]).all() && bounds[1].cmpge(patch[1]).all(),
+			"the bend reaches {patch:?}, past the layer's {bounds:?}"
+		);
+	}
+
+	#[test]
+	fn svg_filter_regions_of_groups_in_turned_groups_hold_their_childrens_bend() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, WarpStyle, stamp_effect};
+
+		// A group turned by the angle, holding a blurred group, holding an image bent within a square on it, upright in the turned group's space
+		let size = DVec2::new(400., 100.);
+		let warp = warp_effect(WarpStyle::ArcUpper, 50., square_on(DAffine2::from_scale(size)));
+		let blur = EffectOperation::Blur {
+			radius_mask: Default::default(),
+			radius: 5.,
+			box_blur: false,
+			gamma: false,
+		};
+		for degrees in [0_f64, 30., 45., 90.] {
+			let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size));
+			stamp_effect(&mut image, Effect::new(&warp));
+			let mut blurred = Item::new_from_element(Graphic::RasterCPU(Box::new(image)));
+			stamp_effect(&mut blurred, Effect::new(&blur));
+			let turned = Item::new_from_element(Graphic::Graphic(Box::new(blurred))).with_attribute(ATTR_TRANSFORM, DAffine2::from_angle(degrees.to_radians()));
+
+			let mut render = SvgRender::new();
+			let render_params = RenderParams {
+				for_export: true,
+				..Default::default()
+			};
+			List::new_from_item(turned).render_svg(&mut render, &render_params);
+
+			// The blur's filter region, in the turned group's space, holds the bulge the image's markup draws
+			let filter = render.svg_defs.split("<filter").nth(1).expect("expected the blur's filter");
+			let attribute = |name: &str| -> f64 {
+				let value = filter.split(&format!(" {name}=\"")).nth(1).and_then(|rest| rest.split('"').next());
+				value.and_then(|value| value.parse().ok()).unwrap_or_else(|| panic!("the filter has no {name}"))
+			};
+			let region = [
+				DVec2::new(attribute("x"), attribute("y")),
+				DVec2::new(attribute("x") + attribute("width"), attribute("y") + attribute("height")),
+			];
+			let patch = warp_patch_box(&warp, DAffine2::IDENTITY, |_| true);
+			assert!(
+				region[0].cmple(patch[0]).all() && region[1].cmpge(patch[1]).all(),
+				"turned {degrees} degrees, the bend reaches {patch:?}, past the filter's {region:?}"
+			);
+		}
+	}
+
 	#[test]
 	fn effects_svg_cannot_express_that_change_nothing_leave_the_content_live() {
 		use graphic_types::raster_types::Image;
@@ -8026,6 +8424,36 @@ mod tests {
 	}
 
 	#[test]
+	fn drawn_bounds_grow_to_a_turned_frame_for_pixelate_but_not_a_halftone() {
+		use graphic_types::EffectOperation;
+
+		// A circle 10 across turned an eighth, with its frame's corners reaching √2 times as far as the circle does
+		let bounds_with = |effect: EffectOperation| {
+			let mut circle = Vector::item_from_bezpath(&kurbo::Circle::new((0., 0.), 5.).to_path(0.01));
+			circle.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+			circle.set_attribute(ATTR_TRANSFORM, DAffine2::from_angle(std::f64::consts::FRAC_PI_4));
+			circle.set_attribute(ATTR_EFFECTS, Effects::from_operations([effect]));
+			match drawn_bounding_box(&Graphic::Vector(Box::new(circle)), DAffine2::IDENTITY) {
+				RenderBoundingBox::Rectangle([_, max]) => max.x,
+				_ => 0.,
+			}
+		};
+
+		// Pixelate's cells fill the frame's corners, while a halftone keeps each pixel's alpha, painting nothing there
+		let pixelated = bounds_with(EffectOperation::Pixelate { cell_size: 3., offset: DVec2::ZERO });
+		let halftone = bounds_with(EffectOperation::ColorHalftone {
+			radius: 3.,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: DVec2::ZERO,
+			phase: 0.,
+		});
+		assert!((pixelated - 5. * std::f64::consts::SQRT_2).abs() < 0.01, "Pixelate draws to {pixelated}");
+		assert!((halftone - 5.).abs() < 0.01, "the halftone draws to {halftone}");
+	}
+
+	#[test]
 	fn svg_paint_overlays_blend_with_the_content_in_gamma() {
 		let mut primitives = SvgFilterPrimitives::default();
 		let (mut full, mut filled) = ("SourceGraphic".to_string(), Some("filled".to_string()));
@@ -8069,7 +8497,8 @@ mod tests {
 		let mut defs = String::new();
 		write_svg_effects_filter(&mut defs, &effects, &layers, 0, 1., 1., bounds, 0, &paints, leading.end..trailing.start, 1.).unwrap();
 		assert_eq!(defs.matches("<feImage").count(), 1, "{defs}");
-		assert!(defs.contains(r#"type="luminanceToAlpha""#) && defs.contains(r#"stdDeviation="2 2""#), "{defs}");
+		assert!(defs.contains(r#"type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.3 0.59 0.11 0 0""#), "{defs}");
+		assert!(defs.contains(r#"stdDeviation="2 2""#) && !defs.contains("luminanceToAlpha"), "{defs}");
 		assert!(defs.contains(r#"<feFuncA type="linear" slope="-0.5" intercept="1" />"#), "{defs}");
 
 		// The two trailing masks become one, which shows the content the second masks, while the leading one stands alone
@@ -8096,6 +8525,40 @@ mod tests {
 			.unwrap_or_else(|_| panic!("blurs and masks draw one layer"));
 		assert_eq!(filter.maps.len(), 1);
 		assert!(!defs.contains("<feImage") && defs.contains(r##"<feFlood flood-color="#000000" flood-opacity="1""##), "{defs}");
+	}
+
+	#[test]
+	fn svg_mask_coverage_weighs_luminance_as_the_cpu_and_gpu_do_in_each_mode() {
+		use graphic_types::MaskMode;
+		use graphic_types::masks::{SVG_LUMINANCE_WEIGHTS, mask_coverage};
+
+		let coverage_markup = |mode| {
+			let mut primitives = SvgFilterPrimitives::default();
+			primitives.mask_coverage("image", mode);
+			primitives.markup
+		};
+		let primaries = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
+
+		// The default mode's matrix leaves the color empty and takes the luminance of pure red, green, and blue into alpha as the CPU and GPU do
+		let markup = coverage_markup(MaskMode::Luminance);
+		let values = markup.split(r#"type="matrix" values=""#).nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_default();
+		let values: Vec<f32> = values.split(' ').filter_map(|value| value.parse().ok()).collect();
+		assert!(values.len() == 20 && values[..15].iter().all(|&value| value == 0.), "{markup}");
+		let alpha_row = |channels: [f32; 4]| (0..4).map(|channel| values[15 + channel] * channels[channel]).sum::<f32>() + values[19];
+		let levels = primaries.map(|primary| (alpha_row(primary) * 255.).round() as u8);
+		assert_eq!(levels, [77, 150, 28], "{markup}");
+		assert_eq!(levels, primaries.map(|primary| (mask_coverage(primary, MaskMode::Luminance) * 255.).round() as u8));
+
+		// The SVG mode is SVG's own `luminanceToAlpha`, whose weights the CPU and GPU take
+		let markup = coverage_markup(MaskMode::LuminanceSvg);
+		assert!(markup.contains(r#"type="luminanceToAlpha""#) && !markup.contains(r#"type="matrix""#), "{markup}");
+		assert_eq!(SVG_LUMINANCE_WEIGHTS, [0.2125, 0.7154, 0.0721]);
+
+		// Both take the luminance over black, which counts the color by its alpha, while the alpha mode takes the image as it is
+		for mode in [MaskMode::Luminance, MaskMode::LuminanceSvg] {
+			assert!(coverage_markup(mode).contains(r#"in="image" in2="effect-1" operator="over""#), "{mode:?}");
+		}
+		assert!(coverage_markup(MaskMode::Alpha).is_empty());
 	}
 
 	#[test]

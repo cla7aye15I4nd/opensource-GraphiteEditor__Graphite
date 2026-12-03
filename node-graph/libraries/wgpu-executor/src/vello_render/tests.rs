@@ -579,6 +579,9 @@ fn shadows_and_glows_fall_where_they_should() {
 		size: 5.,
 		range: 50.,
 		contour: Default::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
 	};
 	let Some(pixels) = render_square_with_effects(vec![glow], 1., 30., 80., size) else { return };
 	for (x, y) in [(27, 55), (82, 55), (55, 27), (55, 82)] {
@@ -611,6 +614,9 @@ fn inner_glows_satins_outlines_and_bevels_fall_where_they_should() {
 		size: 3.,
 		range: 100.,
 		contour: Default::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
 	};
 	let Some(pixels) = render_square(inner_glow(GlowSource::Edge)) else { return };
 	assert_eq!(pixel(&pixels, size, 31, 55), [0, 0, 0, 255], "the edge glows");
@@ -1162,6 +1168,17 @@ fn masks_show_the_content_where_their_graphic_is_light_or_opaque() {
 	assert_eq!(pixel(&pixels, size, 40, 55)[3], 0, "transparent hides it");
 	assert_eq!(pixel(&pixels, size, 70, 55), white, "opaque shows it");
 
+	// Each luminance mode shows the content by its own weights of pure red, green, and blue
+	for (mode, levels) in [(MaskMode::Luminance, [77, 150, 28]), (MaskMode::LuminanceSvg, [54, 182, 18])] {
+		for (primary, level) in [GraphicColor::RED, GraphicColor::GREEN, GraphicColor::BLUE].into_iter().zip(levels) {
+			let Some(pixels) = render(vec![mask(halves(primary, primary), mode, 100., 0., false)]) else {
+				return;
+			};
+			let shown = pixel(&pixels, size, 55, 55)[3];
+			assert!(shown.abs_diff(level) <= 1, "{mode:?} shows {shown} of the content by {primary:?} rather than {level}");
+		}
+	}
+
 	// A feather softens the mask's edge at the middle of the square by a Gaussian
 	let Some(pixels) = render(vec![mask(halves(GraphicColor::BLACK, GraphicColor::WHITE), MaskMode::Luminance, 100., 4., false)]) else {
 		return;
@@ -1665,7 +1682,7 @@ fn gpu_masked_box_blurs_match_the_cpu() {
 				[gray, gray, gray, 1.].map(f16::from_f32)
 			})
 			.collect();
-		let luminance = |texel: &[f16; 4]| mask_coverage(texel.map(f16::to_f32), MaskMode::Luminance).clamp(0., 1.);
+		let luminance = |texel: &[f16; 4]| mask_coverage(texel.map(f16::to_f32), MaskMode::LuminanceSvg).clamp(0., 1.);
 		let luminances: Vec<f32> = map.iter().map(|texel| f16::from_f32(luminance(texel)).to_f32()).collect();
 
 		for (radius, gamma) in [(7.3, false), (7.3, true), (16., false), (30.5, true)] {
@@ -1884,6 +1901,9 @@ fn a_trailing_mask_fades_a_glow_that_still_screens_what_lies_beneath() {
 		size: 5.,
 		range: 50.,
 		contour: Default::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
 	};
 
 	// At 60% density, a mask that's black over the square's left half and absent past the square shows 40% there, and all of the right half
@@ -2298,9 +2318,20 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		size,
 		range,
 		contour,
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
 	};
 	let glow = |technique, spread, size, range, contour| gradient_glow(shadow_color.into(), technique, spread, size, range, contour);
 	let stop = |position, color| GradientStop { position, midpoint: 0.5, color };
+	// A glow roughened by `noise` and, for a gradient, scattered along it by `jitter`
+	let grained = |glow: EffectOperation, noise_amount: f64, jitter_amount: f64| {
+		let mut glow = glow;
+		if let EffectOperation::OuterGlow { noise, jitter, .. } | EffectOperation::InnerGlow { noise, jitter, .. } = &mut glow {
+			(*noise, *jitter) = (noise_amount, jitter_amount);
+		}
+		glow
+	};
 	let fading = Graphic::from(Gradient::new([
 		stop(0., GraphicColor::from_rgbaf32_unchecked(1., 0.9, 0.2, 1.)),
 		stop(0.4, GraphicColor::from_rgbaf32_unchecked(0.9, 0.2, 0.1, 0.8)),
@@ -2349,6 +2380,72 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		vec![glow(GlowTechnique::Precise, 0., 12., 75., bow.clone())],
 		vec![glow(GlowTechnique::Precise, 50., 16., 100., TransferCurve::default())],
 		vec![glow(GlowTechnique::Precise, 80., 10., 100., TransferCurve::default())],
+		// Grain fixed to the content roughens a glow's opacity, and scatters a gradient glow's colors along it
+		vec![grained(glow(GlowTechnique::Precise, 100., 12., 100., TransferCurve::default()), 60., 0.)],
+		vec![grained(glow(GlowTechnique::Softer, 0., 10., 50., TransferCurve::default()), 100., 0.)],
+		vec![grained(gradient_glow(fading.clone(), GlowTechnique::Precise, 0., 14., 75., TransferCurve::default()), 40., 50.)],
+		vec![grained(
+			EffectOperation::InnerGlow {
+				color: shadow_color.into(),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Precise,
+				source: GlowSource::Edge,
+				choke: 0.,
+				size: 12.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise: 0.,
+				jitter: 0.,
+				seed: 0,
+			},
+			50.,
+			0.,
+		)],
+		vec![grained(
+			EffectOperation::InnerGlow {
+				color: inner_gradient.clone(),
+				blend_mode: BlendMode::Normal,
+				technique: GlowTechnique::Softer,
+				source: GlowSource::Edge,
+				choke: 0.,
+				size: 12.,
+				range: 100.,
+				contour: TransferCurve::default(),
+				noise: 0.,
+				jitter: 0.,
+				seed: 0,
+			},
+			30.,
+			60.,
+		)],
+		// Jitter alone, and noisy inner glows reshaped by a range and a contour, from the edges and the center, with other seeds
+		vec![grained(gradient_glow(opaque.clone(), GlowTechnique::Softer, 20., 12., 100., TransferCurve::default()), 0., 80.)],
+		vec![EffectOperation::InnerGlow {
+			color: shadow_color.into(),
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			source: GlowSource::Edge,
+			choke: 10.,
+			size: 12.,
+			range: 50.,
+			contour: TransferCurve::new(vec![DVec2::ZERO, DVec2::new(0.25, 0.75), DVec2::ONE]),
+			noise: 70.,
+			jitter: 0.,
+			seed: 3,
+		}],
+		vec![EffectOperation::InnerGlow {
+			color: shadow_color.into(),
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			source: GlowSource::Center,
+			choke: 10.,
+			size: 12.,
+			range: 60.,
+			contour: TransferCurve::new(vec![DVec2::ZERO, DVec2::new(0.25, 0.75), DVec2::ONE]),
+			noise: 50.,
+			jitter: 0.,
+			seed: 5,
+		}],
 		vec![glow(GlowTechnique::Softer, 0., 6., 50., bow.clone())],
 		vec![gradient_glow(fading.clone(), GlowTechnique::Precise, 0., 14., 75., TransferCurve::default())],
 		vec![gradient_glow(opaque.clone(), GlowTechnique::Softer, 25., 12., 50., bow.clone())],
@@ -2361,6 +2458,9 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 			size: 7.,
 			range: 50.,
 			contour: TransferCurve::default(),
+			noise: 0.,
+			jitter: 0.,
+			seed: 0,
 		}],
 		vec![EffectOperation::InnerGlow {
 			color: shadow_color.into(),
@@ -2371,6 +2471,9 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 			size: 10.,
 			range: 75.,
 			contour: TransferCurve::default(),
+			noise: 0.,
+			jitter: 0.,
+			seed: 0,
 		}],
 		vec![EffectOperation::Satin {
 			color: shadow_color,
@@ -2418,6 +2521,9 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 			size: 9.,
 			range: 50.,
 			contour: TransferCurve::default(),
+			noise: 0.,
+			jitter: 0.,
+			seed: 0,
 		}],
 		vec![bevel(BevelStyle::InnerBevel, BevelTechnique::Smooth, BevelDirection::Up, 8., 0.)],
 		vec![bevel(BevelStyle::OuterBevel, BevelTechnique::ChiselHard, BevelDirection::Down, 6., 2.)],
@@ -2592,6 +2698,9 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		size: 7.,
 		range: 50.,
 		contour: TransferCurve::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
 	};
 	let masked_radius_blur = |radius_mask: &Graphic, radius, box_blur, gamma| EffectOperation::Blur {
 		radius_mask: radius_mask.clone(),
@@ -2604,8 +2713,11 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		blend_mode: BlendMode::Normal,
 		opacity: 100.,
 	};
+	let make_opaque = |strength| EffectOperation::Adjustment(Adjustment::MakeOpaque { strength });
 	let mask_cases = [
 		vec![mask(&mask_image, MaskMode::Luminance, 100., 0., false)],
+		vec![mask(&mask_image, MaskMode::LuminanceSvg, 100., 0., false)],
+		vec![mask(&linear, MaskMode::LuminanceSvg, 80., 3., true)],
 		vec![mask(&mask_image, MaskMode::Alpha, 70., 3., true)],
 		vec![mask(&linear, MaskMode::Luminance, 100., 6., false)],
 		vec![mask(&radial, MaskMode::Alpha, 100., 0., false)],
@@ -2648,6 +2760,16 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		vec![painted(&checker), masked_radius_blur(&mask_image, 8., true, false)],
 		// Boxes of each pixel's own fractional width across hard edges, in gamma
 		vec![painted(&checks), masked_radius_blur(&resampled, 15.5, true, true)],
+		// Masked content's translucent alpha lifted toward opaque by each strength, with the empty space around it left empty
+		vec![mask(&mask_image, MaskMode::Luminance, 100., 0., false), make_opaque(0.)],
+		vec![mask(&mask_image, MaskMode::Luminance, 100., 0., false), make_opaque(50.)],
+		vec![mask(&mask_image, MaskMode::Luminance, 100., 0., false), make_opaque(100.)],
+		// No strength still carries out the adjustments after it
+		vec![
+			mask(&mask_image, MaskMode::Luminance, 100., 0., false),
+			make_opaque(0.),
+			EffectOperation::Adjustment(Adjustment::Invert),
+		],
 	];
 
 	// Content in a color of its own, so every mode has colors to blend
@@ -2869,6 +2991,8 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 					..
 				}) => 8,
 				Some(operation @ EffectOperation::Outline { .. }) if operation.drawn_paints().next().is_some() => 3,
+				// A noisy outer glow fades by its raw strength over 0.12, which amplifies eightfold the rounding of that strength where it falls steeply, across a full spread's last pixel
+				Some(EffectOperation::OuterGlow { noise, spread, .. }) if *noise > 0. && *spread >= 100. => 8,
 				// A texture's paint rounds to eight bits, which the two renderers can land a level apart, moving the surface by its depth times its span over 255
 				Some(EffectOperation::BevelAndEmboss { texture, .. }) if !matches!(texture, Graphic::None(_)) => 6,
 				// A slope contour steeper than a straight line amplifies the rounding of the GPU's half-float heights
@@ -3172,7 +3296,8 @@ fn gpu_tone_adjustments_match_the_cpu_kernels() {
 		),
 		("Invert", Adjustment::Invert),
 		("Solarize", Adjustment::Solarize),
-		("Make Opaque", Adjustment::MakeOpaque),
+		("Make Opaque", Adjustment::MakeOpaque { strength: 100. }),
+		("Make Opaque at half strength", Adjustment::MakeOpaque { strength: 50. }),
 	];
 	assert_gpu_adjustments_match_the_cpu_kernels(runs.into_iter().map(|(name, adjustment)| (name, vec![adjustment])).collect());
 }
@@ -3847,7 +3972,7 @@ fn gpu_runs_of_several_adjustments_match_the_cpu_kernels() {
 		("Exposure, Vibrance, Invert, then Posterize", vec![exposure.clone(), vibrance.clone(), Adjustment::Invert, posterize]),
 		(
 			"Levels fading alpha, Make Opaque, Channel Mixer, then Threshold",
-			vec![levels.clone(), Adjustment::MakeOpaque, channel_mixer.clone(), threshold],
+			vec![levels.clone(), Adjustment::MakeOpaque { strength: 100. }, channel_mixer.clone(), threshold],
 		),
 		("Vibrance, an unreadable Color Lookup, then Curves", vec![vibrance.clone(), unreadable_lookup.clone(), curves.clone()]),
 		("an unreadable Color Lookup alone", vec![unreadable_lookup]),
@@ -3860,12 +3985,12 @@ fn gpu_runs_of_several_adjustments_match_the_cpu_kernels() {
 		("Color Balance, then a Color Burn of black", vec![color_balance, color_burn]),
 		(
 			"Curves emptying faint pixels, then Make Opaque",
-			vec![emptying_curves.clone(), Adjustment::MakeOpaque, Adjustment::Invert],
+			vec![emptying_curves.clone(), Adjustment::MakeOpaque { strength: 100. }, Adjustment::Invert],
 		),
 		// The pass emptying a pixel ends before the Color Lookup's own pass, and the one after it with Make Opaque still leaves the pixel empty
 		(
 			"Curves emptying faint pixels, then a Color Lookup and Make Opaque",
-			vec![emptying_curves, identity_lookup, Adjustment::MakeOpaque],
+			vec![emptying_curves, identity_lookup, Adjustment::MakeOpaque { strength: 100. }],
 		),
 	];
 	assert_gpu_adjustments_stray_at_most(0.3, runs, &[1., 0.5]);
@@ -3920,7 +4045,7 @@ fn passes_of_a_split_run_hand_on_their_results_unrounded() {
 
 	// An alpha too faint for a half float to hold, which Make Opaque then lifts
 	let faint = levels(identity, record(0., 100., 2e-6));
-	let lifted = vec![faint, split, Adjustment::MakeOpaque];
+	let lifted = vec![faint, split, Adjustment::MakeOpaque { strength: 100. }];
 
 	// Grays a 4096th apart, hundreds of which land within the stretch
 	let grays: Vec<core_types::Color> = (0..=4096)
@@ -4214,10 +4339,12 @@ fn adjustments_leave_the_empty_space_around_content_empty() {
 		alpha: TransferCurve::new(vec![DVec2::ZERO, DVec2::new(1., 0.)]),
 		..Default::default()
 	}));
+	let make_opaque = |strength| Adjustment::MakeOpaque { strength };
 	let cases = [
-		("Make Opaque", vec![Adjustment::MakeOpaque], 255),
+		("Make Opaque", vec![make_opaque(100.)], 255),
+		("Make Opaque at half strength", vec![make_opaque(50.)], 255),
 		("Levels with a raised alpha output", vec![raised_alpha], 255),
-		("Curves emptying alpha, then Make Opaque", vec![emptied, Adjustment::MakeOpaque], 0),
+		("Curves emptying alpha, then Make Opaque", vec![emptied, make_opaque(100.)], 0),
 	];
 
 	for (name, run, alpha_within) in cases {
@@ -4234,6 +4361,145 @@ fn adjustments_leave_the_empty_space_around_content_empty() {
 		assert_eq!(pixel(&pixels, size, 64, 64)[3], alpha_within, "{name} within the content");
 		assert_eq!(pixel(&pixels, size, 42, 42), [0; 4], "{name} within the content's bounds");
 		assert_eq!(pixel(&pixels, size, 4, 4), [0; 4], "{name} past the content's bounds");
+	}
+}
+
+#[test]
+fn grained_glows_match_the_cpu_zoomed_in_and_out() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::Color as GraphicColor;
+	use core_types::list::Item;
+	use core_types::transfer_curve::TransferCurve;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::vector_types::gradient::{Gradient, GradientStop};
+	use graphic_types::{EffectOperation, Effects, GlowSource, GlowTechnique, Graphic};
+	use raster_kernels::evaluate_raster_effects;
+
+	let (min, max) = (24., 56.);
+	let stop = |position, color| GradientStop { position, midpoint: 0.5, color };
+	let fading = Graphic::from(Gradient::new([
+		stop(0., GraphicColor::from_rgbaf32_unchecked(1., 0.9, 0.2, 1.)),
+		stop(1., GraphicColor::from_rgbaf32_unchecked(0.2, 0., 0.6, 0.3)),
+	]));
+	let transparent = Graphic::from(Gradient::new([
+		stop(0., GraphicColor::from_rgbaf32_unchecked(0.9, 0.1, 0.3, 0.)),
+		stop(1., GraphicColor::from_rgbaf32_unchecked(0.1, 0.6, 0.9, 0.)),
+	]));
+	let glows = [
+		EffectOperation::OuterGlow {
+			color: GraphicColor::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 0.75).into(),
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			spread: 30.,
+			size: 8.,
+			range: 100.,
+			contour: TransferCurve::default(),
+			noise: 60.,
+			jitter: 0.,
+			seed: 2,
+		},
+		EffectOperation::InnerGlow {
+			color: fading,
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			source: GlowSource::Edge,
+			choke: 0.,
+			size: 8.,
+			range: 100.,
+			contour: TransferCurve::default(),
+			noise: 40.,
+			jitter: 50.,
+			seed: 0,
+		},
+		// Shown only by its noise, with its colors jittered
+		EffectOperation::OuterGlow {
+			color: transparent,
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			spread: 50.,
+			size: 8.,
+			range: 100.,
+			contour: TransferCurve::default(),
+			noise: 100.,
+			jitter: 40.,
+			seed: 5,
+		},
+		// Noise too slight to change anything in 32-bit floats
+		EffectOperation::OuterGlow {
+			color: GraphicColor::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 0.75).into(),
+			blend_mode: BlendMode::Normal,
+			technique: GlowTechnique::Precise,
+			spread: 100.,
+			size: 8.,
+			range: 100.,
+			contour: TransferCurve::default(),
+			noise: 0.000001,
+			jitter: 0.,
+			seed: 2,
+		},
+	];
+
+	let zooms = [
+		// Twice and half as many pixels as document pixels, with the render's corner at negative document pixels so the grain's cells there are negative too
+		(2., DVec2::new(10., 6.), 160),
+		(0.5, DVec2::new(4., 2.), 48),
+		// An eighth as many, where each pixel spans more grain than it samples
+		(0.125, DVec2::new(3., 2.), 16),
+		// The render cutting off the content's upper left, so it starts partway into the grain
+		(2., DVec2::new(-70., -60.), 160),
+	];
+	for (scale, offset, side) in zooms {
+		for glow in glows.clone() {
+			let effects = Effects::from_operations([glow.clone()]);
+			let size = UVec2::splat(side);
+			let square = Rect::new(min, min, max, max);
+			// The grain lies in the effect space, which has its origin at the content's, the square's corner
+			let effect_space = DAffine2::from_translation(DVec2::splat(min));
+			let Some(gpu) = render(size, |scene| {
+				scene.draw_placed(Affine::translate((offset.x, offset.y)) * Affine::scale(scale), |scene| {
+					scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(square), effect_space, None, &mut |_, _| {}, &mut |scene| {
+						scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square)
+					});
+				});
+			}) else {
+				return;
+			};
+
+			// The same square as a raster at the same pixels per document pixel
+			let pixels = ((max - min) * scale) as u32;
+			let mut item = Item::new_from_element(Raster::new_cpu(Image::new(pixels, pixels, GraphicColor::WHITE)))
+				.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(min)) * DAffine2::from_scale(DVec2::splat(max - min)));
+			graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(&glow));
+			let evaluated = evaluate_raster_effects(item);
+			let placement: DAffine2 = evaluated.attribute_cloned_or_default(ATTR_TRANSFORM);
+			let raster = evaluated.element();
+			let document_to_pixels = DAffine2::from_scale(DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse();
+
+			let mut worst = 0;
+			for y in 0..size.y {
+				for x in 0..size.x {
+					let document = (DVec2::new(x as f64 + 0.5, y as f64 + 0.5) - offset) / scale;
+					let point = document_to_pixels.transform_point2(document).floor();
+					let inside = point.x >= 0. && point.y >= 0. && point.x < raster.width as f64 && point.y < raster.height as f64;
+					let cpu = match inside {
+						true => {
+							let [red, green, blue, alpha] = raster.data[(point.y as u32 * raster.width + point.x as u32) as usize].to_gamma_srgb_channels();
+							[red * alpha, green * alpha, blue * alpha, alpha].map(|channel| channel * 255.)
+						}
+						false => [0.; 4],
+					};
+
+					let gpu = pixel(&gpu, size, x, y);
+					let gpu_alpha = gpu[3] as f32 / 255.;
+					for channel in 0..4 {
+						let gpu_channel = if channel == 3 { gpu[3] as f32 } else { gpu[channel] as f32 * gpu_alpha };
+						worst = worst.max((cpu[channel] - gpu_channel).abs().round() as u32);
+					}
+				}
+			}
+			assert!(worst <= 2, "{effects:?} at {scale} pixels per document pixel differs from the GPU by up to {worst} levels");
+		}
 	}
 }
 
@@ -5022,22 +5288,34 @@ fn x_and_y_displacement(
 }
 
 /// A 50 by 50 raster at (`offset`, `offset`), one pixel per document unit, of colors varying across it around a hole, carrying `effects` with `fill`.
+/// Its colors are whole 8-bit levels, which the GPU's copy of it holds exactly.
 fn patterned_raster(offset: f64, effects: &[graphic_types::EffectOperation], fill: f64) -> core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>> {
+	patterned_raster_sized(offset, UVec2::splat(50), effects, fill)
+}
+
+/// Like [`patterned_raster`], `size` pixels across.
+fn patterned_raster_sized(
+	offset: f64,
+	size: UVec2,
+	effects: &[graphic_types::EffectOperation],
+	fill: f64,
+) -> core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>> {
 	use core_types::list::Item;
 	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM};
 	use graphic_types::raster_types::{Image, Raster};
 	use graphic_types::stamp_effect;
 
-	let data = (0..50 * 50)
+	let level = |channel: f32| (channel * 255.).round() / 255.;
+	let data = (0..size.x * size.y)
 		.map(|index| {
-			let (x, y) = ((index % 50) as f32 + 0.5, (index / 50) as f32 + 0.5);
+			let (x, y) = ((index % size.x) as f32 + 0.5, (index / size.x) as f32 + 0.5);
 			let alpha = if (x - 32.).hypot(y - 20.) < 7. { 0. } else { 1. };
-			core_types::Color::from_gamma_srgb_channels(x / 50., y / 50., ((x * 0.4).sin() * 0.5 + 0.5) * (1. - y / 100.), alpha)
+			core_types::Color::from_gamma_srgb_channels(level(x / 50.), level(y / 50.), level(((x * 0.4).sin() * 0.5 + 0.5) * (1. - y / 100.)), alpha)
 		})
 		.collect();
-	let placement = DAffine2::from_translation(glam::DVec2::splat(offset)) * DAffine2::from_scale(glam::DVec2::splat(50.));
+	let placement = DAffine2::from_translation(glam::DVec2::splat(offset)) * DAffine2::from_scale(size.as_dvec2());
 
-	let mut item = Item::new_from_element(Raster::new_cpu(Image { width: 50, height: 50, data }))
+	let mut item = Item::new_from_element(Raster::new_cpu(Image { width: size.x, height: size.y, data }))
 		.with_attribute(ATTR_TRANSFORM, placement)
 		.with_attribute(ATTR_OPACITY_FILL, fill);
 	effects.iter().for_each(|operation| stamp_effect(&mut item, stamped_at(operation, placement)));
@@ -5058,20 +5336,80 @@ fn gpu_and_cpu_difference(item: core_types::list::Item<graphic_types::raster_typ
 
 /// Like [`gpu_and_cpu_difference`], with the GPU rendering through a `view` (a zoom, say), which should keep the evaluated raster's pixels on the render's.
 fn gpu_and_cpu_difference_in_view(item: core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>, size: UVec2, view: DAffine2) -> Option<u32> {
-	use core_types::ATTR_TRANSFORM;
+	Some(gpu_and_cpu_differences_in_view(item, size, view)?.into_iter().max().unwrap_or_default())
+}
+
+/// How much the GPU's render of `item` through a `view` and its CPU evaluation differ by at each of the render's pixels, row by row, as [`gpu_and_cpu_difference_in_view`] measures it.
+fn gpu_and_cpu_differences_in_view(item: core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>, size: UVec2, view: DAffine2) -> Option<Vec<u32>> {
 	use rendering::{Render, RenderParams};
 
 	let graphic = graphic_types::Graphic::RasterCPU(Box::new(item.clone()));
 	let gpu = render_in_view(size, view, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))?;
+	Some(cpu_differences(&gpu, size, item, view, UVec2::ZERO, size))
+}
+
+/// The GPU's renders of the `items` (as if each were drawn alone in a render `tile` pixels across), drawn side by side in one render in rows of `columns`, each cut from it. `None` without a GPU.
+fn gpu_tiles(items: &[core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>], tile: UVec2, columns: u32) -> Option<Vec<Vec<[u8; 4]>>> {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::{Item, List};
+	use rendering::{Render, RenderParams};
+
+	// Each item moved into its tile, which its effects follow
+	let origin = |index: usize| UVec2::new(index as u32 % columns, index as u32 / columns) * tile;
+	let placed = items.iter().enumerate().map(|(index, item)| {
+		let transform: DAffine2 = item.attribute_cloned_or_default(ATTR_TRANSFORM);
+		let item = item.clone().with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(origin(index).as_dvec2()) * transform);
+		Item::new_from_element(graphic_types::Graphic::from(item))
+	});
+	let graphic = graphic_types::Graphic::GraphicList(placed.collect::<List<_>>());
+	let size = UVec2::new(columns, (items.len() as u32).div_ceil(columns)) * tile;
+	let gpu = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))?;
+
+	let tiles = (0..items.len()).map(|index| {
+		let origin = origin(index);
+		(0..tile.y)
+			.flat_map(|y| (0..tile.x).map(move |x| (x, y)))
+			.map(|(x, y)| pixel(&gpu, size, origin.x + x, origin.y + y))
+			.collect()
+	});
+	Some(tiles.collect())
+}
+
+/// Like [`gpu_and_cpu_differences_in_view`] for each of the `items` (as if each were drawn alone in a render `tile` pixels across), drawn together as [`gpu_tiles`] draws them:
+/// each one's tile, and how much its CPU evaluation differs from it at each pixel there, row by row. `None` without a GPU.
+fn gpu_tiles_and_cpu_differences(
+	items: Vec<core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>>,
+	tile: UVec2,
+	columns: u32,
+) -> Option<Vec<(Vec<[u8; 4]>, Vec<u32>)>> {
+	let tiles = gpu_tiles(&items, tile, columns)?;
+	let differences = items
+		.into_iter()
+		.zip(&tiles)
+		.map(|(item, pixels)| cpu_differences(pixels, tile, item, DAffine2::IDENTITY, UVec2::ZERO, tile));
+	Some(tiles.iter().cloned().zip(differences).collect())
+}
+
+/// How much the CPU evaluation of `item` through a `view` differs from the `gpu` render of it, `size` pixels across, at each pixel of the part `extent` across from `origin`, row by row,
+/// in levels of their premultiplied channels.
+fn cpu_differences(
+	gpu: &[[u8; 4]],
+	size: UVec2,
+	item: core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>,
+	view: DAffine2,
+	origin: UVec2,
+	extent: UVec2,
+) -> Vec<u32> {
+	use core_types::ATTR_TRANSFORM;
 
 	let evaluated = raster_kernels::evaluate_raster_effects(item);
 	let placement: DAffine2 = evaluated.attribute_cloned_or_default(ATTR_TRANSFORM);
 	let raster = evaluated.element();
 	let document_to_pixels = DAffine2::from_scale(glam::DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse() * view.inverse();
 
-	let mut worst = 0;
-	for y in 0..size.y {
-		for x in 0..size.x {
+	let mut differences = Vec::with_capacity((extent.x * extent.y) as usize);
+	for y in origin.y..origin.y + extent.y {
+		for x in origin.x..origin.x + extent.x {
 			let point = document_to_pixels.transform_point2(glam::DVec2::new(x as f64 + 0.5, y as f64 + 0.5)).floor();
 			let inside = point.x >= 0. && point.y >= 0. && point.x < raster.width as f64 && point.y < raster.height as f64;
 			let cpu = if inside {
@@ -5082,15 +5420,16 @@ fn gpu_and_cpu_difference_in_view(item: core_types::list::Item<graphic_types::ra
 			let [red, green, blue, alpha] = cpu.to_gamma_srgb_channels();
 			let cpu = [red * alpha, green * alpha, blue * alpha, alpha].map(|channel| channel * 255.);
 
-			let gpu = pixel(&gpu, size, x, y);
+			let gpu = pixel(gpu, size, x, y);
 			let gpu_alpha = gpu[3] as f32 / 255.;
-			for channel in 0..4 {
+			let difference = (0..4).map(|channel| {
 				let gpu_channel = if channel == 3 { gpu[3] as f32 } else { gpu[channel] as f32 * gpu_alpha };
-				worst = worst.max((cpu[channel] - gpu_channel).abs().round() as u32);
-			}
+				(cpu[channel] - gpu_channel).abs().round() as u32
+			});
+			differences.push(difference.max().unwrap_or_default());
 		}
 	}
-	Some(worst)
+	differences
 }
 
 /// A straight-alpha pixel's levels with its color multiplied by its alpha, which compare meaningfully even where it's nearly transparent.
@@ -5390,6 +5729,60 @@ fn resampling_effects_match_on_the_cpu_and_gpu() {
 		}],
 		vec![EffectOperation::PolarCoordinates { inverse: false, transform: on_image }],
 		vec![EffectOperation::PolarCoordinates { inverse: true, transform: on_image }],
+		vec![EffectOperation::Pixelate { cell_size: 7., offset: DVec2::ZERO }],
+		vec![EffectOperation::Pixelate { cell_size: 9.5, offset: DVec2::ZERO }],
+		vec![EffectOperation::Pixelate { cell_size: 7.3, offset: DVec2::ZERO }],
+		vec![EffectOperation::Pixelate { cell_size: 10., offset: DVec2::ZERO }],
+		// Cells and screens placed off the content's origin, with its sides cutting cells on all four
+		vec![EffectOperation::Pixelate {
+			cell_size: 7.3,
+			offset: DVec2::new(3.25, -4.6),
+		}],
+		vec![EffectOperation::Pixelate {
+			cell_size: 10.,
+			offset: DVec2::new(-12.5, 7.),
+		}],
+		vec![EffectOperation::ColorHalftone {
+			radius: 4.,
+			red_angle: 45.,
+			green_angle: 45.,
+			blue_angle: 45.,
+			offset: DVec2::new(12.3, -5.7),
+			phase: 35.,
+		}],
+		vec![EffectOperation::ColorHalftone {
+			radius: 5.,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: DVec2::new(-30.4, 61.),
+			phase: 80.,
+		}],
+		vec![EffectOperation::ColorHalftone {
+			radius: 4.,
+			red_angle: 45.,
+			green_angle: 45.,
+			blue_angle: 45.,
+			offset: DVec2::ZERO,
+			phase: 0.,
+		}],
+		vec![EffectOperation::ColorHalftone {
+			radius: 6.,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: glam::DVec2::ZERO,
+			phase: 0.,
+		}],
+		// Dots too close together to print, which show their tone
+		vec![EffectOperation::ColorHalftone {
+			radius: 1.,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: glam::DVec2::ZERO,
+			phase: 0.,
+		}],
 	];
 
 	// Maps of grays rising across and falling down in whole 8-bit levels, a pixel for each of the content's, read across and down or along angles
@@ -5539,6 +5932,24 @@ fn resampling_effects_match_on_turned_zoomed_and_oblong_content() {
 			seed: 5,
 		},
 	];
+	let pixelate = |offset| EffectOperation::Pixelate { cell_size: 2.3, offset };
+	let halftone = |radius, offset, phase| EffectOperation::ColorHalftone {
+		radius,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset,
+		phase,
+	};
+	// Dots of radius 0.75 have their boxes' sides on the centers of pixels half a unit across
+	let pixelations = [
+		pixelate(DVec2::ZERO),
+		pixelate(DVec2::new(0.7, -1.1)),
+		halftone(3., DVec2::ZERO, 0.),
+		halftone(3., DVec2::new(7.4, 2.9), 65.),
+		halftone(0.75, DVec2::ZERO, 0.),
+	];
+	let cases = cases.into_iter().chain(pixelations).collect::<Vec<_>>();
 	for placement in [upright, turned] {
 		let displacements = [across_and_down(placement), angled(placement)];
 		for effect in displacements.iter().chain(&warps(placement)).chain(&cases) {
@@ -6166,6 +6577,27 @@ fn frame_relative_effects_carry_what_earlier_effects_paint_past_the_frame_on_the
 			edge_mode: GradientSpread::Repeat,
 			seed: 7,
 		},
+		EffectOperation::Pixelate { cell_size: 7.3, offset: DVec2::ZERO },
+		EffectOperation::Pixelate {
+			cell_size: 10.,
+			offset: DVec2::new(4.5, -3.2),
+		},
+		EffectOperation::ColorHalftone {
+			radius: 6.,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: DVec2::ZERO,
+			phase: 0.,
+		},
+		EffectOperation::ColorHalftone {
+			radius: 4.,
+			red_angle: 45.,
+			green_angle: 45.,
+			blue_angle: 45.,
+			offset: DVec2::new(-9., 14.),
+			phase: 50.,
+		},
 	];
 	// Image maps placed on the frame, leaving what's past it in place, or reaching past it to move that too.
 	// Each lies a pixel to each of the content's, so the GPU's interpolation can't round a level differently and move a hard edge.
@@ -6201,7 +6633,15 @@ fn frame_relative_effects_read_nothing_of_the_contents_edge_past_a_frame_cutting
 	// A white square from 10.3 to 30.3, so the frame's sides cut through texels holding the content's antialiased edge, with nothing past the frame to carry
 	let ripple = |edge_mode| EffectOperation::Ripple { amount: 300., size: 16., edge_mode };
 	let size = UVec2::splat(48);
-	for effect in [ripple(GradientSpread::Pad), ripple(GradientSpread::Repeat), ripple(GradientSpread::Reflect)] {
+	for effect in [
+		ripple(GradientSpread::Pad),
+		ripple(GradientSpread::Repeat),
+		ripple(GradientSpread::Reflect),
+		EffectOperation::Pixelate {
+			cell_size: 7.3,
+			offset: glam::DVec2::ZERO,
+		},
+	] {
 		let Some(pixels) = render_square_with_effects(vec![effect.clone()], 1., 10.3, 30.3, size) else {
 			return;
 		};
@@ -6209,7 +6649,7 @@ fn frame_relative_effects_read_nothing_of_the_contents_edge_past_a_frame_cutting
 			let past_frame = !(10..=30).contains(&x) || !(10..=30).contains(&y);
 			assert!(!past_frame || pixel(&pixels, size, x, y)[3] == 0, "{effect:?} paints {:?} at ({x}, {y})", pixel(&pixels, size, x, y));
 
-			// The displacements read the texels wholly within the frame from within it, which are opaque, rather than the content's edge
+			// The texels wholly within the frame read or average those wholly within it, which are opaque, rather than the content's edge
 			let within_frame = (11..30).contains(&x) && (11..30).contains(&y);
 			assert!(!within_frame || pixel(&pixels, size, x, y)[3] == 255, "{effect:?} fades ({x}, {y}) to {:?}", pixel(&pixels, size, x, y));
 		}
@@ -6324,7 +6764,15 @@ fn frame_relative_effects_read_nothing_of_the_contents_edge_past_a_turned_frame(
 		* DAffine2::from_angle(std::f64::consts::FRAC_PI_4)
 		* DAffine2::from_scale(glam::DVec2::splat(30.))
 		* DAffine2::from_translation(glam::DVec2::splat(-0.5));
-	for effect in [ripple(GradientSpread::Pad), ripple(GradientSpread::Repeat), ripple(GradientSpread::Reflect)] {
+	for effect in [
+		ripple(GradientSpread::Pad),
+		ripple(GradientSpread::Repeat),
+		ripple(GradientSpread::Reflect),
+		EffectOperation::Pixelate {
+			cell_size: 7.3,
+			offset: glam::DVec2::ZERO,
+		},
+	] {
 		let Some(past) = texels_past_frame_through_effects(vec![effect.clone()], placement, UVec2::splat(64)) else {
 			return;
 		};
@@ -6857,7 +7305,20 @@ fn resampling_effects_read_what_lies_beyond_the_view() {
 	let ripple = |edge_mode| EffectOperation::Ripple { amount: 400., size: 32., edge_mode };
 	let ripples = [GradientSpread::Clear, GradientSpread::Repeat, GradientSpread::Pad, GradientSpread::Reflect].map(ripple);
 
-	for effect in [spin, twirl, polar].into_iter().chain(ripples) {
+	let pixelate = EffectOperation::Pixelate {
+		cell_size: 7.3,
+		offset: glam::DVec2::ZERO,
+	};
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 5.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+
+	for effect in [spin, twirl, polar, pixelate, halftone].into_iter().chain(ripples) {
 		let graphic = Graphic::RasterCPU(Box::new(patterned_raster(20., std::slice::from_ref(&effect), 1.)));
 		let graphic = &graphic;
 		let draw = |offset: f64| move |scene: &mut VelloSceneBuilder| graphic.render_to_vello(scene, DAffine2::from_translation(DVec2::new(-offset, 0.)), &RenderParams::default());
@@ -6871,6 +7332,847 @@ fn resampling_effects_read_what_lies_beyond_the_view() {
 				assert!(difference <= 1, "{effect:?} at ({x}, {y}) shows {actual:?} rather than {expected:?}");
 			}
 		}
+	}
+}
+
+/// An opaque raster `size` pixels across at (`offset`, `offset`), `pixels_per_unit` of them to each document unit, carrying `effects`.
+/// Each pixel takes the gamma-encoded `color` at its column and row, rounded to whole 8-bit levels as the GPU uploads them.
+fn leveled_raster(
+	offset: f64,
+	size: UVec2,
+	pixels_per_unit: f64,
+	color: impl Fn(u32, u32) -> [f32; 3],
+	effects: &[graphic_types::EffectOperation],
+) -> core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>> {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, stamp_effect};
+
+	let data = (0..size.x * size.y)
+		.map(|index| {
+			let [red, green, blue] = color(index % size.x, index / size.x).map(|channel| (channel * 255.).round() / 255.);
+			core_types::Color::from_gamma_srgb_channels(red, green, blue, 1.)
+		})
+		.collect();
+	let placement = DAffine2::from_translation(glam::DVec2::splat(offset)) * DAffine2::from_scale(size.as_dvec2() / pixels_per_unit);
+
+	let mut item = Item::new_from_element(Raster::new_cpu(Image { width: size.x, height: size.y, data })).with_attribute(ATTR_TRANSFORM, placement);
+	effects.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+	item
+}
+
+#[test]
+fn color_halftones_with_large_dots_match_on_the_cpu_and_gpu() {
+	use graphic_types::EffectOperation;
+
+	// Dark content prints dots nearly filling their cells, up to the largest radius PSD interop brings.
+	// Light content prints small dots, with edges that move farthest for a change in ink, in levels just past steps of a half float, which the GPU's working textures round to.
+	let dark = |x: u32, y: u32| [0.02 + 0.14 * x as f32 / 200., 0.16 - 0.12 * y as f32 / 200., 0.04 + 0.1 * (x * y) as f32 / 40_000.];
+	let light = |_: u32, _: u32| [224. / 255., 192. / 255., 160. / 255.];
+	for radius in [127., 90., 64.] {
+		let halftone = EffectOperation::ColorHalftone {
+			radius,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: glam::DVec2::ZERO,
+			phase: 0.,
+		};
+		for (tone, color) in [("dark", &dark as &dyn Fn(u32, u32) -> [f32; 3]), ("light", &light)] {
+			let Some(worst) = gpu_and_cpu_difference(leveled_raster(28., UVec2::splat(200), 1., color, std::slice::from_ref(&halftone)), UVec2::splat(256)) else {
+				return;
+			};
+			assert!(worst <= 3, "{tone} dots of radius {radius} differ from the GPU by up to {worst} levels");
+		}
+	}
+}
+
+#[test]
+fn pixelations_averaging_sparsely_match_on_the_cpu_and_gpu() {
+	use graphic_types::EffectOperation;
+
+	// A cell and a dot's square each hold more pixels than an average takes, so they're sampled every other one across and down.
+	// Red alternates by column and green by row, in levels just past steps of a half float, so sampling other columns or rows than the CPU's would change the colors.
+	let level = |odd: u32| (64 + 128 * odd) as f32 / 255.;
+	let stripes = |x: u32, y: u32| [level(x % 2), level(y % 2), 128. / 255.];
+	let pixelate = EffectOperation::Pixelate {
+		cell_size: 280.,
+		offset: glam::DVec2::ZERO,
+	};
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 140.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+	for effect in [pixelate, halftone] {
+		let Some(worst) = gpu_and_cpu_difference(leveled_raster(10., UVec2::splat(300), 1., stripes, std::slice::from_ref(&effect)), UVec2::splat(320)) else {
+			return;
+		};
+		assert!(worst <= 3, "{effect:?} differs from the GPU by up to {worst} levels");
+	}
+}
+
+/// Renders the raster `item` at its own placement into a render `size` across.
+fn render_raster(item: core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>>, size: UVec2) -> Option<Vec<[u8; 4]>> {
+	use rendering::{Render, RenderParams};
+
+	let graphic = graphic_types::Graphic::RasterCPU(Box::new(item));
+	render_in_view(size, DAffine2::IDENTITY, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))
+}
+
+#[test]
+fn pixelations_of_more_texels_than_an_average_tests_one_by_one_take_the_mean_of_every_one() {
+	use graphic_types::EffectOperation;
+
+	// Opaque columns a texel wide alternating between levels 64 and 192, which average to 128, as a flat gray of that level does
+	let stripes = |x: u32, _: u32| [(64 + 128 * (x % 2)) as f32 / 255.; 3];
+	let gray = |_: u32, _: u32| [128. / 255.; 3];
+	let size = UVec2::splat(320);
+
+	// Cells 280 texels across from the content's origin, the first from 10 to 290, show the gray
+	let Some(pixelated) = render_raster(
+		leveled_raster(
+			10.,
+			UVec2::splat(300),
+			1.,
+			stripes,
+			&[EffectOperation::Pixelate {
+				cell_size: 280.,
+				offset: glam::DVec2::ZERO,
+			}],
+		),
+		size,
+	) else {
+		return;
+	};
+	for (x, y) in [(10, 10), (150, 149), (289, 289)] {
+		let shown = pixel(&pixelated, size, x, y);
+		assert!(
+			shown[..3].iter().all(|&channel| channel.abs_diff(128) <= 1),
+			"({x}, {y}) shows {shown:?} rather than the gray of level 128"
+		);
+	}
+
+	// A halftone's dot squares 260 across ink the stripes as they ink the gray, where each dot reaching a texel has its whole square within the content, from 10 to 610
+	let halftone = [EffectOperation::ColorHalftone {
+		radius: 130.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	}];
+	let size = UVec2::splat(620);
+	let (Some(striped), Some(flat)) = (
+		render_raster(leveled_raster(10., UVec2::splat(600), 1., stripes, &halftone), size),
+		render_raster(leveled_raster(10., UVec2::splat(600), 1., gray, &halftone), size),
+	) else {
+		return;
+	};
+	for (x, y) in (280..340).flat_map(|y| (280..340).map(move |x| (x, y))) {
+		let (striped, flat) = (pixel(&striped, size, x, y), pixel(&flat, size, x, y));
+		let worst = (0..3).map(|channel| striped[channel].abs_diff(flat[channel])).max().unwrap_or_default();
+		assert!(worst <= 2, "({x}, {y}) inks the stripes as {striped:?} rather than {flat:?}");
+	}
+}
+
+/// Holds pixelations' tables on this thread to textures `limit` texels across for as long as it lives.
+struct TableDimensionLimit;
+
+impl TableDimensionLimit {
+	fn new(limit: u32) -> Self {
+		crate::vello_effects::TABLE_DIMENSION_LIMIT.with(|forced| forced.set(Some(limit)));
+		Self
+	}
+}
+
+impl Drop for TableDimensionLimit {
+	fn drop(&mut self) {
+		crate::vello_effects::TABLE_DIMENSION_LIMIT.with(|forced| forced.set(None));
+	}
+}
+
+#[test]
+fn pixelation_tables_wider_than_a_texture_allows_wrap_their_rows_rather_than_change_how_they_look() {
+	use graphic_types::EffectOperation;
+
+	let gradient = |x: u32, y: u32| [0.2 + 0.6 * x as f32 / 512., 0.7 - 0.5 * y as f32 / 512., 0.4];
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 2.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+
+	// Held to these sizes, neither table fits without wrapping: a halftone's three channels of dots take more than 400 rows, and Pixelate's cells over a strip of 512 by 64 more than 100 columns
+	for (raster, size, limit) in [
+		(leveled_raster(8., UVec2::splat(384), 1., gradient, std::slice::from_ref(&halftone)), UVec2::splat(400), 400),
+		(
+			leveled_raster(
+				8.,
+				UVec2::new(512, 64),
+				1.,
+				gradient,
+				&[EffectOperation::Pixelate {
+					cell_size: 4.,
+					offset: glam::DVec2::ZERO,
+				}],
+			),
+			UVec2::new(528, 80),
+			100,
+		),
+	] {
+		let Some(unlimited) = render_raster(raster.clone(), size) else { return };
+		let limited = {
+			let _limit = TableDimensionLimit::new(limit);
+			render_raster(raster, size)
+		};
+		let Some(limited) = limited else { return };
+
+		let differing = unlimited.iter().zip(&limited).position(|(unlimited, limited)| unlimited != limited);
+		assert!(
+			differing.is_none(),
+			"held to {limit} texels across, ({}, {}) shows {:?} rather than {:?}",
+			differing.unwrap_or_default() as u32 % size.x,
+			differing.unwrap_or_default() as u32 / size.x,
+			differing.map(|index| limited[index]),
+			differing.map(|index| unlimited[index])
+		);
+	}
+}
+
+#[test]
+fn color_halftones_with_dots_under_a_unit_across_match_on_the_cpu_and_gpu() {
+	use graphic_types::EffectOperation;
+
+	// Dark content of four pixels to each unit, viewed at four times the size so its pixels land on the render's.
+	// Its dots snap far enough from their lattice points to reach pixels nearest a cell well past their own.
+	let dark = |x: u32, y: u32| [0.1 + 0.2 * x as f32 / 128., 0.2 - 0.1 * y as f32 / 128., 0.05];
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 0.5,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+	let view = DAffine2::from_scale(glam::DVec2::splat(4.));
+	let Some(worst) = gpu_and_cpu_difference_in_view(leveled_raster(4., UVec2::splat(128), 4., dark, &[halftone]), UVec2::splat(160), view) else {
+		return;
+	};
+	assert!(worst <= 3, "the dots differ from the GPU by up to {worst} levels");
+}
+
+#[test]
+fn color_halftones_of_dots_far_under_a_unit_apart_ink_each_texel_they_snap_together_to_reach_on_the_cpu_and_gpu() {
+	use glam::DVec2;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// Opaque black over a frame 4 units across and 2 units past each side, at 40 pixels to each unit, with dots of radius 0.05 on upright screens placed as PSD places them.
+	// Lattice points up to a unit and a half away snap together onto each whole unit, where the 98 at (-1, 1) from the frame's corner fill their dot.
+	let (size, bounds) = (UVec2::splat(320), Rect::new(0., 0., 320., 320.));
+	let (frame, effect_space) = (
+		DAffine2::from_translation(DVec2::splat(80.)) * DAffine2::from_scale(DVec2::splat(160.)),
+		DAffine2::from_scale(DVec2::splat(40.)) * DAffine2::from_translation(DVec2::splat(2.)),
+	);
+	let halftone = psd_color_halftone(0.05, [0.; 3], DVec2::splat(4.));
+	let Some(pixels) = render_with_effect_in_frame(halftone.clone(), frame, effect_space, bounds, size, |scene| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &bounds);
+	}) else {
+		return;
+	};
+	assert_eq!(pixel(&pixels, size, 40, 120), [0, 0, 0, 255], "the texel past the frame's side nearest the unit at (-1, 1) isn't inked");
+
+	// The CPU's halftone of the same texels and frame
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = vec![[0., 0., 0., 1.]; (size.x * size.y) as usize];
+	let Some(frame) = EffectFrame::new(effect_space.inverse() * frame, effect_space) else {
+		panic!("the frame doesn't collapse")
+	};
+	let expected = cpu_pixelated(&halftone, &plane, &frame);
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+		let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+		let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+		assert!(worst <= 3., "({x}, {y}) shows {gpu:?} rather than {cpu:?}");
+	}
+}
+
+#[test]
+fn color_halftones_under_a_fill_print_what_lies_beneath_the_content_alike_on_the_cpu_and_gpu() {
+	use core_types::list::Item;
+	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+	// Opaque white content at a fill over an opaque black shadow beneath it and a translucent red one overlapping it, neither knocked out, printed as dots too close together to print and as dots that print
+	let shadow = |color: core_types::Color, offset: DVec2| EffectOperation::DropShadow {
+		color,
+		blend_mode: BlendMode::Normal,
+		angle: offset.y.atan2(-offset.x).to_degrees(),
+		distance: offset.length(),
+		spread: 0.,
+		size: 0.,
+		contour: Default::default(),
+		knockout: false,
+	};
+	let shadows = [
+		shadow(core_types::Color::BLACK, DVec2::ZERO),
+		shadow(core_types::Color::from_rgbaf32_unchecked(1., 0., 0., 0.6), DVec2::splat(6.)),
+	];
+	for (fill, radius) in [(0., 1.), (0.5, 1.), (0., 3.), (0.5, 3.)] {
+		let halftone = EffectOperation::ColorHalftone {
+			radius,
+			red_angle: 108.,
+			green_angle: 162.,
+			blue_angle: 90.,
+			offset: glam::DVec2::ZERO,
+			phase: 0.,
+		};
+		let mut item = Item::new_from_element(Raster::new_cpu(Image::new(24, 24, core_types::Color::WHITE)))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(8.)) * DAffine2::from_scale(DVec2::splat(24.)))
+			.with_attribute(ATTR_OPACITY_FILL, fill);
+		shadows.iter().chain([&halftone]).for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+
+		let Some(worst) = gpu_and_cpu_difference(item, UVec2::splat(48)) else { return };
+		assert!(worst <= 3, "at fill {fill} and radius {radius}, the halftone differs from the GPU by up to {worst} levels");
+	}
+}
+
+#[test]
+fn color_halftones_ink_nothing_of_the_contents_edge_at_a_frame_cutting_through_texels() {
+	use glam::DVec2;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// A black square from 10.3 to 30.3 amid its hard white shadow, so the frame's sides cut through texels holding the content's antialiased edge, with its origin at its corner and its dots placed as PSD places them
+	let shadow = drop_shadow(core_types::Color::WHITE, DVec2::ZERO, 12., 100.);
+	let halftone = psd_color_halftone(4. * std::f64::consts::SQRT_2, [0., 90., 180.], DVec2::splat(20.));
+	let (size, effect_space) = (UVec2::splat(48), DAffine2::from_translation(DVec2::splat(10.3)));
+	let Some(pixels) = render_square_over_backdrop_in(vec![shadow, halftone.clone()], effect_space, 1., 1., BlendMode::Normal, None, Color::BLACK, 10.3, 30.3, size) else {
+		return;
+	};
+
+	// The CPU's halftone of the square as its dots should read it, black wherever a texel's center lies within the frame and white past it
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y)
+		.map(|index| {
+			if (10..30).contains(&(index % size.x)) && (10..30).contains(&(index / size.x)) {
+				[0., 0., 0., 1.]
+			} else {
+				[1.; 4]
+			}
+		})
+		.collect();
+	let Some(frame) = EffectFrame::new(DAffine2::from_scale(DVec2::splat(20.)), effect_space) else {
+		panic!("the square has a frame")
+	};
+	let expected = cpu_pixelated(&halftone, &plane, &frame);
+
+	// Within the shadow, the dots take their ink only from texels the frame covers wholly or not at all, so the edge's gray changes none of them
+	for (x, y) in (4..=36).flat_map(|y| (4..=36).map(move |x| (x, y))) {
+		let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+		let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+		let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+		assert!(worst <= 3., "({x}, {y}) shows {gpu:?} rather than {cpu:?}");
+	}
+}
+
+/// Renders `draw` through the `effect` placed in the `frame`, with the content within `bounds`, in an `effect_space` placed in the document.
+fn render_with_effect_in_frame(
+	effect: graphic_types::EffectOperation,
+	frame: DAffine2,
+	effect_space: DAffine2,
+	bounds: Rect,
+	size: UVec2,
+	mut draw: impl FnMut(&mut VelloSceneBuilder),
+) -> Option<Vec<[u8; 4]>> {
+	let effects = graphic_types::Effects::from_operations([effect]);
+	render(size, |scene| {
+		scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(bounds), effect_space, Some((frame, 0.)), &mut |_, _| {}, &mut draw)
+	})
+}
+
+/// The CPU's Pixelate or Color Halftone of a premultiplied `plane` in the `frame`, as the `effect` makes it.
+fn cpu_pixelated(
+	effect: &graphic_types::EffectOperation,
+	plane: &raster_kernels::effect_kernels::Plane<[f32; 4]>,
+	frame: &graphic_types::resampling::EffectFrame,
+) -> raster_kernels::effect_kernels::Plane<[f32; 4]> {
+	use graphic_types::EffectOperation;
+	use graphic_types::resampling::HalftoneScreen;
+	use raster_kernels::resample_kernels::{halftoned, pixelated};
+
+	match (effect, HalftoneScreen::of(effect, frame)) {
+		(&EffectOperation::Pixelate { cell_size, offset }, _) => pixelated(plane, cell_size, offset, frame),
+		(_, Some(screens)) => halftoned(plane, &screens, frame),
+		_ => panic!("{effect:?} isn't a pixelation"),
+	}
+}
+
+/// For PSD interop, a color halftone of dots up to `radius` across on screens at `angles`, placed as PSD places them on content `size` across with its origin at its frame's corner.
+fn psd_color_halftone(radius: f64, [red_angle, green_angle, blue_angle]: [f64; 3], size: glam::DVec2) -> graphic_types::EffectOperation {
+	let (offset, phase) = graphic_types::resampling::halftone_placement_from_psd(size, radius);
+	graphic_types::EffectOperation::ColorHalftone {
+		radius,
+		red_angle,
+		green_angle,
+		blue_angle,
+		offset,
+		phase,
+	}
+}
+
+/// Asserts that the `effect`, placed in a frame leaning `lean` radians from flat, leaves a square from (12, 12) to (52, 52) of black and white columns a pixel wide as it is, on the CPU and GPU alike.
+/// Each row of texels lies in a row of the frame's cells of its own, and runs across cells or dots holding a few texels each.
+fn assert_stripes_stay_in_a_frame_leaning_nearly_flat(effect: graphic_types::EffectOperation, lean: f64) {
+	use glam::DVec2;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	let frame = DAffine2::from_cols(DVec2::new(40., 0.), DVec2::new(lean.cos(), lean.sin()) * 40., DVec2::splat(12.));
+	let square = Rect::new(12., 12., 52., 52.);
+	let draw_stripes = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square);
+		for x in (12..52).step_by(2) {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &Rect::new(x as f64, 12., x as f64 + 1., 52.));
+		}
+	};
+
+	let size = UVec2::splat(64);
+	let Some(with_effect) = render_with_effect_in_frame(effect.clone(), frame, DAffine2::IDENTITY, square, size, draw_stripes) else {
+		return;
+	};
+	let Some(stripes) = render(size, draw_stripes) else { return };
+	for (index, (actual, expected)) in with_effect.iter().zip(&stripes).enumerate() {
+		let worst = (0..4).map(|channel| actual[channel].abs_diff(expected[channel])).max().unwrap_or_default();
+		assert!(worst <= 1, "{effect:?} leaning {lean} shows {actual:?} at ({}, {}) rather than {expected:?}", index % 64, index / 64);
+	}
+
+	// The CPU's result on the same texels and frame
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y)
+		.map(|index| match ((12..52).contains(&(index % size.x)) && (12..52).contains(&(index / size.x)), index % 2 == 0) {
+			(true, true) => [0., 0., 0., 1.],
+			(true, false) => [1.; 4],
+			(false, _) => [0.; 4],
+		})
+		.collect();
+	let Some(frame) = EffectFrame::new(frame, DAffine2::IDENTITY) else {
+		panic!("the frame doesn't collapse")
+	};
+	let expected = cpu_pixelated(&effect, &plane, &frame);
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+		let gpu = premultiplied_levels(pixel(&with_effect, size, x, y));
+		let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+		assert!(worst <= 1., "{effect:?} leaning {lean} shows {gpu:?} at ({x}, {y}) on the GPU rather than {cpu:?} as on the CPU");
+	}
+}
+
+#[test]
+fn pixelations_of_more_texels_than_an_average_tests_one_by_one_match_on_the_cpu_and_gpu_in_a_skewed_frame() {
+	use glam::DVec2;
+	use graphic_types::EffectOperation;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// Black and white columns a texel wide over a square from 16 to 496, under a frame turned and skewed off the texels, so its sides cut through them
+	let (size, square) = (UVec2::splat(512), Rect::new(16., 16., 496., 496.));
+	let placement = DAffine2::from_cols(DVec2::new(400., 230.9), DVec2::new(-150., 360.), DVec2::new(160.3, 20.7));
+	let draw_stripes = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square);
+		for x in (16..496).step_by(2) {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &Rect::new(x as f64, 16., x as f64 + 1., 496.));
+		}
+	};
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y)
+		.map(|index| {
+			let (x, y) = (index % size.x, index / size.x);
+			match ((16..496).contains(&x) && (16..496).contains(&y), x % 2 == 0) {
+				(true, true) => [0., 0., 0., 1.],
+				(true, false) => [1.; 4],
+				(false, _) => [0.; 4],
+			}
+		})
+		.collect();
+	let Some(frame) = EffectFrame::new(placement, DAffine2::IDENTITY) else {
+		panic!("the frame doesn't collapse")
+	};
+
+	// Cells and dot squares wider than an average tests one by one, within the frame, past its sides, and cut by them
+	let pixelate = EffectOperation::Pixelate {
+		cell_size: 300.,
+		offset: DVec2::new(120., -45.),
+	};
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 130.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: DVec2::new(300., 210.),
+		phase: 30.,
+	};
+
+	// Within the square, since the render draws a frame-relative effect no farther than the content's bounds and what earlier effects paint past them
+	for effect in [pixelate, halftone] {
+		let expected = cpu_pixelated(&effect, &plane, &frame);
+		let Some(pixels) = render_with_effect_in_frame(effect.clone(), placement, DAffine2::IDENTITY, square, size, draw_stripes) else {
+			return;
+		};
+		for (x, y) in (16..496).flat_map(|y| (16..496).map(move |x| (x, y))) {
+			let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+			let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+			let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+			assert!(worst <= 3., "{effect:?} shows {gpu:?} at ({x}, {y}) rather than {cpu:?}");
+		}
+	}
+}
+
+#[test]
+fn pixelates_with_far_more_cells_than_texels_leave_the_content_as_it_is() {
+	use graphic_types::EffectOperation;
+
+	// Leaning 1e-4, the render spans hundreds of thousands of rows of cells, more than a texture holds.
+	// Leaning 0.01, it spans hundreds of rows and as many columns, which a texture holds, though that's over a hundred cells for each texel.
+	// Pixelating would average each run of a row's texels in one cell to gray.
+	for (lean, cell_size) in [(1e-4, 2.), (0.01, 8.)] {
+		assert_stripes_stay_in_a_frame_leaning_nearly_flat(EffectOperation::Pixelate { cell_size, offset: glam::DVec2::ZERO }, lean);
+	}
+}
+
+#[test]
+fn color_halftones_with_far_more_dots_than_texels_print_their_tone() {
+	use graphic_types::EffectOperation;
+
+	// Far more dots than texels, though few enough around each texel to print, which give way to their tone, the opaque content's own color
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 8.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+	assert_stripes_stay_in_a_frame_leaning_nearly_flat(halftone, 0.02);
+}
+
+#[test]
+fn color_halftones_over_regions_far_wider_than_tall_match_on_the_cpu_and_gpu() {
+	use graphic_types::EffectOperation;
+
+	// A strip 1024 by 64 texels, with dots 2.8 texels apart on screens turned from its axes.
+	// Their lattices span about the square on its longer side, so their table holds six times as many dots as the strip has texels.
+	let gradient = |x: u32, y: u32| [0.2 + 0.6 * x as f32 / 1024., 0.7 - 0.5 * y as f32 / 64., 0.4];
+	let halftone = EffectOperation::ColorHalftone {
+		radius: 2.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset: glam::DVec2::ZERO,
+		phase: 0.,
+	};
+	let size = UVec2::new(1024, 64);
+	let Some(worst) = gpu_and_cpu_difference(leveled_raster(0., size, 1., gradient, &[halftone]), size) else {
+		return;
+	};
+	assert!(worst <= 3, "the dots differ from the GPU by up to {worst} levels");
+}
+
+#[test]
+fn pixelate_cells_hundreds_of_texels_wide_hold_the_texels_up_to_their_boundaries() {
+	use graphic_types::EffectOperation;
+
+	// Cells 512 texels wide over red and then blue halves, each half one cell
+	let (size, bounds) = (UVec2::new(1024, 2), Rect::new(0., 0., 1024., 2.));
+	let frame = DAffine2::from_scale(glam::DVec2::new(1024., 2.));
+	let pixelate = EffectOperation::Pixelate {
+		cell_size: 512.,
+		offset: glam::DVec2::ZERO,
+	};
+	let Some(pixels) = render_with_effect_in_frame(pixelate, frame, DAffine2::IDENTITY, bounds, size, |scene| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 0, 0), None, &Rect::new(0., 0., 512., 2.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0, 0, 255), None, &Rect::new(512., 0., 1024., 2.));
+	}) else {
+		return;
+	};
+
+	for x in [0, 511, 512, 1023] {
+		let expected = if x < 512 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+		assert_eq!(pixel(&pixels, size, x, 0), expected, "texel {x} shows another cell");
+	}
+}
+
+#[test]
+fn color_halftone_dot_boxes_hundreds_of_texels_wide_hold_the_same_texels_on_the_cpu_and_gpu() {
+	use glam::DVec2;
+	use graphic_types::resampling::{EffectFrame, HalftoneScreen};
+	use raster_kernels::effect_kernels::Plane;
+
+	// Dots of radius 256 square to a frame 1024 across, placed as PSD places them, seen through a window holding the dot at the frame's center and the column of texels just before its box's near side
+	let frame_size = DVec2::splat(1024.);
+	let halftone = psd_color_halftone(256., [0.; 3], frame_size);
+	let Some([screen, ..]) = EffectFrame::new(DAffine2::from_scale(frame_size), DAffine2::IDENTITY).and_then(|frame| HalftoneScreen::of(&halftone, &frame)) else {
+		panic!("the halftone has screens")
+	};
+	let center = screen.dot_center(screen.cell_at(frame_size / 2.));
+	let window = center - DVec2::new(260., 3.);
+	let (frame, effect_space) = (DAffine2::from_translation(-window) * DAffine2::from_scale(frame_size), DAffine2::from_translation(-window));
+
+	// White but for that column, which only the box of the dot before it holds, and that dot lies outside the window
+	let (size, bounds) = (UVec2::new(264, 6), Rect::new(0., 0., 264., 6.));
+	let column = (center.x - 257. - window.x) as u32;
+	let Some(pixels) = render_with_effect_in_frame(halftone.clone(), frame, effect_space, bounds, size, |scene| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &bounds);
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &Rect::new(column as f64, 0., column as f64 + 1., 6.));
+	}) else {
+		return;
+	};
+
+	// The CPU's halftone of the same window
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y).map(|index| if index % size.x == column { [0., 0., 0., 1.] } else { [1.; 4] }).collect();
+	let Some(frame) = EffectFrame::new(effect_space.inverse() * frame, effect_space) else {
+		panic!("the window has a frame")
+	};
+	let expected = cpu_pixelated(&halftone, &plane, &frame);
+
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+		let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+		let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+		assert!(worst <= 1., "({x}, {y}) shows {gpu:?} rather than {cpu:?}");
+	}
+}
+
+#[test]
+fn color_halftone_dot_boxes_hundreds_of_texels_wide_hold_the_row_a_tie_nudge_brings_into_them_on_the_cpu_and_gpu() {
+	use glam::DVec2;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// A frame 1000 units across at 2 texels to each unit from (10.53125, 10.53125), with its origin there, seen through a window from texel 770.
+	// The box of the dot of radius 127 nearest its center, placed as PSD places it, starts at 8.53125, a 32nd of a texel past row 8's centers, which a tie's nudge of a 16th of a texel brings within it.
+	let (size, bounds) = (UVec2::splat(280), Rect::new(0., 0., 280., 280.));
+	let (frame, effect_space) = (
+		DAffine2::from_translation(DVec2::splat(10.53125 - 770.)) * DAffine2::from_scale(DVec2::splat(2000.)),
+		DAffine2::from_translation(DVec2::splat(10.53125 - 770.)) * DAffine2::from_scale(DVec2::splat(2.)),
+	);
+	let halftone = psd_color_halftone(127., [0.; 3], DVec2::splat(1000.));
+
+	// White but for that row, which inks the dot at (262.5, 262.5) about 13 texels across
+	let Some(pixels) = render_with_effect_in_frame(halftone.clone(), frame, effect_space, bounds, size, |scene| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &bounds);
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &Rect::new(0., 8., 280., 9.));
+	}) else {
+		return;
+	};
+	assert_eq!(pixel(&pixels, size, 262, 262), [0, 0, 0, 255], "the dot's center isn't inked");
+
+	// The CPU's halftone of the same window
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y).map(|index| if index / size.x == 8 { [0., 0., 0., 1.] } else { [1.; 4] }).collect();
+	let Some(frame) = EffectFrame::new(effect_space.inverse() * frame, effect_space) else {
+		panic!("the window has a frame")
+	};
+	let expected = cpu_pixelated(&halftone, &plane, &frame);
+
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+		let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+		let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+		assert!(worst <= 3., "({x}, {y}) shows {gpu:?} rather than {cpu:?}");
+	}
+}
+
+#[test]
+fn pixelate_cells_cut_by_the_frames_far_sides_keep_the_contents_edge() {
+	use graphic_types::EffectOperation;
+
+	// Squares from 10.3, with their origin there, and far sides cutting through texels, in cells leaving none on their side of the frame's edge in the last column and row or just past them.
+	// That's the last to 30.8 in cells of 10 and to 30.3 in cells of 6.6, those past it to 29.3 in cells of 10, and both to 30.3 in cells of 1.5.
+	let (size, effect_space) = (UVec2::splat(48), DAffine2::from_translation(glam::DVec2::splat(10.3)));
+	for (max, cell_size) in [(30.8, 10.), (30.3, 6.6), (29.3, 10.), (30.3, 1.5)] {
+		let Some(square) = render_square_with_effects(vec![], 1., 10.3, max, size) else { return };
+		let pixelate = EffectOperation::Pixelate { cell_size, offset: glam::DVec2::ZERO };
+		let Some(pixelated) = render_square_with_effects_in(vec![pixelate], effect_space, 1., 10.3, max, size) else {
+			return;
+		};
+
+		// Flat content averages to itself, so the texels the frame's sides cut through keep the content's edge
+		for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+			let (expected, actual) = (premultiplied_levels(pixel(&square, size, x, y)), premultiplied_levels(pixel(&pixelated, size, x, y)));
+			let worst = (0..4).map(|channel| (expected[channel] - actual[channel]).abs()).fold(0., f32::max);
+			assert!(worst <= 2., "in cells of {cell_size}, ({x}, {y}) shows {actual:?} rather than {expected:?}");
+		}
+	}
+}
+
+#[test]
+fn color_halftone_dots_snap_alike_on_the_cpu_and_gpu_across_a_vast_frame() {
+	use glam::DVec2;
+	use graphic_types::Effects;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// A gray square 8001 across with its origin at its corner, viewed where dots of its red screen, placed as PSD places them, lie within a ten-thousandth of a unit of a tie between two whole units from its corner.
+	// Single precision can't tell those apart there.
+	let halftone = psd_color_halftone(8., [108., 162., 90.], DVec2::splat(8001.));
+	let effects = Effects::from_operations([halftone.clone()]);
+	let gray = 128. / 255.;
+	let (size, margin) = (UVec2::splat(64), 32);
+
+	for near_tie in [
+		DVec2::new(370., 7376.),
+		DVec2::new(678., 7417.),
+		DVec2::new(986., 7457.),
+		DVec2::new(1294., 7498.),
+		DVec2::new(268., 6665.),
+	] {
+		let corner = DVec2::splat(32.) - near_tie;
+		let placement = DAffine2::from_translation(corner) * DAffine2::from_scale(DVec2::splat(8001.));
+		let square = Rect::new(corner.x, corner.y, corner.x + 8001., corner.y + 8001.);
+		let pixels = render(size, |scene| {
+			scene.draw_effects(
+				&effects,
+				1.,
+				1.,
+				BlendMode::Normal,
+				true,
+				Some(square),
+				DAffine2::from_translation(corner),
+				Some((placement, 0.)),
+				&mut |_, _| {},
+				&mut |scene| scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(128, 128, 128), None, &square),
+			)
+		});
+		let Some(pixels) = pixels else { return };
+
+		// The CPU's halftone of the same part of the square, with a margin holding all that the dots in view average
+		let mut plane = Plane::<[f32; 4]>::new((size.x + 2 * margin) as usize, (size.y + 2 * margin) as usize);
+		plane.data.fill([gray, gray, gray, 1.]);
+		let Some(frame) = EffectFrame::new(DAffine2::from_scale(DVec2::splat(8001.)), DAffine2::from_translation(DVec2::splat(margin as f64) + corner)) else {
+			panic!("the square has a frame")
+		};
+		let expected = cpu_pixelated(&halftone, &plane, &frame);
+
+		for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+			let cpu = expected.data[((y + margin) * (size.x + 2 * margin) + x + margin) as usize].map(|channel| channel * 255.);
+			let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+			let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+			assert!(worst <= 3., "near {near_tie}, ({x}, {y}) shows {gpu:?} rather than {cpu:?}");
+		}
+	}
+}
+
+#[test]
+fn pixelations_far_from_the_contents_origin_match_on_the_cpu_and_gpu() {
+	use glam::DVec2;
+	use graphic_types::EffectOperation;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// A square of four colors from 8 to 56 with its origin 100,000 units away, under cells and dots placed back on it, which single precision can't place from that origin
+	let (size, square) = (UVec2::splat(64), Rect::new(8., 8., 56., 56.));
+	let frame = DAffine2::from_translation(DVec2::splat(8.)) * DAffine2::from_scale(DVec2::splat(48.));
+	let effect_space = DAffine2::from_translation(DVec2::new(-100_000., 70_000.));
+	let on_square = DVec2::new(100_019.3, -69_985.6);
+	let quadrant_color = |x: u32, y: u32| [[220, 40, 40], [40, 200, 60], [30, 60, 210], [230, 200, 50]][(x >= 32) as usize + 2 * (y >= 32) as usize];
+	let draw_quadrants = |scene: &mut VelloSceneBuilder| {
+		for (x, y) in [(8, 8), (32, 8), (8, 32), (32, 32)] {
+			let [red, green, blue] = quadrant_color(x, y);
+			scene.fill(
+				Fill::NonZero,
+				Affine::IDENTITY,
+				Color::from_rgb8(red, green, blue),
+				None,
+				&Rect::new(x as f64, y as f64, x as f64 + 24., y as f64 + 24.),
+			);
+		}
+	};
+
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y)
+		.map(|index| {
+			let (x, y) = (index % size.x, index / size.x);
+			if !(8..56).contains(&x) || !(8..56).contains(&y) {
+				return [0.; 4];
+			}
+			let [red, green, blue] = quadrant_color(x, y).map(|level| level as f32 / 255.);
+			[red, green, blue, 1.]
+		})
+		.collect();
+	let Some(cpu_frame) = EffectFrame::new(effect_space.inverse() * frame, effect_space) else {
+		panic!("the square has a frame")
+	};
+
+	// Then cells and screens placed far away themselves, with boundaries and dots hundreds of millions of cells from where they're placed
+	let pixelate = |cell_size, offset| EffectOperation::Pixelate { cell_size, offset };
+	let halftone = |offset, phase| EffectOperation::ColorHalftone {
+		radius: 3.,
+		red_angle: 108.,
+		green_angle: 162.,
+		blue_angle: 90.,
+		offset,
+		phase,
+	};
+	let effects = [pixelate(5.3, on_square), halftone(on_square, 40.), pixelate(1e9, on_square), halftone(DVec2::splat(-1e9), 0.)];
+	for effect in effects {
+		let Some(pixels) = render_with_effect_in_frame(effect.clone(), frame, effect_space, square, size, draw_quadrants) else {
+			return;
+		};
+		let expected = cpu_pixelated(&effect, &plane, &cpu_frame);
+		for (x, y) in (8..56).flat_map(|y| (8..56).map(move |x| (x, y))) {
+			let cpu = expected.data[(y * size.x + x) as usize].map(|channel| channel * 255.);
+			let gpu = premultiplied_levels(pixel(&pixels, size, x, y));
+			let worst = (0..4).map(|channel| (cpu[channel] - gpu[channel]).abs()).fold(0., f32::max);
+			assert!(worst <= 3., "{effect:?} shows {gpu:?} at ({x}, {y}) rather than {cpu:?}");
+		}
+	}
+}
+
+#[test]
+fn pixelate_cells_far_wider_than_the_frame_meet_where_they_lie_within_it_on_the_gpu() {
+	use glam::DVec2;
+	use graphic_types::EffectOperation;
+	use graphic_types::resampling::EffectFrame;
+	use raster_kernels::effect_kernels::Plane;
+
+	// An opaque square 64 across with its origin at its corner, black on its left half and white on its right, in cells 10^9 across meeting at its middle
+	let (size, square) = (UVec2::splat(64), Rect::new(0., 0., 64., 64.));
+	let frame = DAffine2::from_scale(DVec2::splat(64.));
+	let pixelate = EffectOperation::Pixelate {
+		cell_size: 1e9,
+		offset: DVec2::splat(32.),
+	};
+	let Some(pixels) = render_with_effect_in_frame(pixelate.clone(), frame, DAffine2::IDENTITY, square, size, |scene| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &Rect::new(0., 0., 32., 64.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &Rect::new(32., 0., 64., 64.));
+	}) else {
+		return;
+	};
+
+	// Each cell holds one half, which keeps its color, as on the CPU
+	let mut plane = Plane::<[f32; 4]>::new(size.x as usize, size.y as usize);
+	plane.data = (0..size.x * size.y).map(|index| if index % size.x < 32 { [0., 0., 0., 1.] } else { [1.; 4] }).collect();
+	let Some(cpu_frame) = EffectFrame::new(frame, DAffine2::IDENTITY) else {
+		panic!("the square has a frame")
+	};
+	let expected = cpu_pixelated(&pixelate, &plane, &cpu_frame);
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let index = (y * size.x + x) as usize;
+		assert_eq!(expected.data[index], plane.data[index], "({x}, {y}) shows another half on the CPU");
+		let shown = if x < 32 { [0, 0, 0, 255] } else { [255; 4] };
+		assert_eq!(pixel(&pixels, size, x, y), shown, "({x}, {y}) shows another half on the GPU");
 	}
 }
 
@@ -6907,4 +8209,934 @@ fn warps_fill_the_corners_of_their_square_in_a_clipped_turned_group() {
 	};
 	assert_eq!(pixel(&pixels, size, 64, 64), [255, 0, 0, 255], "the unwrapped disc shows over the base");
 	assert_eq!(pixel(&pixels, size, 101, 64), [255, 0, 0, 255], "the square's corner past the disc's bounds is filled");
+}
+
+/// A Warp of `style` bending by `bend` within the square its `transform` places.
+fn warp_effect(style: graphic_types::WarpStyle, bend: f64, transform: DAffine2) -> graphic_types::EffectOperation {
+	graphic_types::EffectOperation::Warp {
+		style,
+		bend,
+		horizontal_distortion: 0.,
+		vertical_distortion: 0.,
+		vertical: false,
+		transform,
+	}
+}
+
+/// The transform placing a warp's square on the unit square that `placement` places, as on the frame of content it places.
+fn square_on(placement: DAffine2) -> DAffine2 {
+	placement * DAffine2::from_translation(glam::DVec2::splat(0.5))
+}
+
+#[test]
+fn warp_effects_on_a_tilted_canvas_keep_all_they_paint() {
+	use glam::DVec2;
+	use graphic_types::{EffectOperation, Graphic, WarpStyle};
+	use rendering::{Render, RenderParams};
+
+	// Within a square on a raster 200 by 100 at the origin
+	let on_raster = square_on(DAffine2::from_scale(DVec2::new(200., 100.)));
+	let chains = [
+		// A rise with both distortions reaches far past one corner of its square, past both sides there, on a canvas tilted off the document's axes
+		vec![EffectOperation::Warp {
+			style: WarpStyle::Rise,
+			bend: -50.,
+			horizontal_distortion: 50.,
+			vertical_distortion: 50.,
+			vertical: false,
+			transform: on_raster,
+		}],
+		// An arch bends far above its square yet within its tilted bounds, where a twist after it clears it, bending what remains within the square
+		vec![warp_effect(WarpStyle::Arch, 80., on_raster), warp_effect(WarpStyle::Twist, -50., on_raster)],
+	];
+	let size = UVec2::splat(480);
+
+	for effects in &chains {
+		let item = patterned_raster_sized(0., UVec2::new(200, 100), effects, 1.);
+
+		for degrees in [30_f64, 45.] {
+			let view = DAffine2::from_translation(DVec2::splat(240.)) * DAffine2::from_angle(degrees.to_radians()) * DAffine2::from_translation(-DVec2::new(100., 50.));
+
+			// The GPU's warp, beside the CPU's warped image drawn plainly through the same view
+			let warped = Graphic::RasterCPU(Box::new(item.clone()));
+			let Some(gpu) = render_in_view(size, view, |scene| warped.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+				return;
+			};
+			let evaluated = Graphic::RasterCPU(Box::new(raster_kernels::evaluate_raster_effects(item.clone())));
+			let Some(cpu) = render_in_view(size, view, |scene| evaluated.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+				return;
+			};
+
+			// Where the CPU's image shows the content, so does the GPU's
+			let missing = (0..size.x * size.y).filter(|index| pixel(&cpu, size, index % size.x, index / size.x)[3] > 192 && pixel(&gpu, size, index % size.x, index / size.x)[3] < 64);
+			let missing = missing.count();
+			assert!(missing <= 2, "{effects:?} tilted {degrees} degrees, {missing} pixels of the content are missing on the GPU");
+		}
+	}
+}
+
+#[test]
+fn warp_effects_match_on_the_cpu_and_gpu() {
+	use core_types::ATTR_TRANSFORM;
+	use glam::DVec2;
+	use graphic_types::{EffectOperation, WarpStyle};
+
+	let warp = |style, bend, horizontal_distortion, vertical_distortion, vertical, transform| EffectOperation::Warp {
+		style,
+		bend,
+		horizontal_distortion,
+		vertical_distortion,
+		vertical,
+		transform,
+	};
+	let shadow = drop_shadow(core_types::Color::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 0.75), DVec2::new(4., 5.), 3., 0.);
+
+	// Within a square on the image 50 pixels across, measured from its corner
+	let on_image = square_on(DAffine2::from_scale(DVec2::splat(50.)));
+
+	// Every style bent both ways short of folding over itself, where a crease's texels could fall to either side
+	use WarpStyle::*;
+	let styles = [Arc, ArcLower, ArcUpper, Arch, Bulge, ShellLower, ShellUpper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist];
+	let mut cases: Vec<Vec<EffectOperation>> = styles.iter().flat_map(|&style| [40., -30.].map(|bend| vec![warp(style, bend, 0., 0., false, on_image)])).collect();
+	cases.extend([
+		vec![warp(Arc, 30., 25., -20., false, on_image)],
+		vec![warp(Flag, 35., 0., 0., true, on_image)],
+		vec![warp(Bulge, -25., -30., 15., true, on_image)],
+		// What a shadow paints past the square clears, as on the CPU
+		vec![shadow.clone(), warp(Arc, 45., 0., 0., false, on_image)],
+		vec![shadow.clone(), warp(Wave, 50., 0., 0., false, on_image)],
+	]);
+	// All of them side by side in one render
+	let filled_cases: Vec<_> = cases.iter().flat_map(|effects| [1., 0.5].map(|fill| (effects, fill))).collect();
+	let items = filled_cases.iter().map(|&(effects, fill)| patterned_raster(55., effects, fill)).collect();
+	let Some(tiles) = gpu_tiles_and_cpu_differences(items, UVec2::new(160, 160), 10) else {
+		return;
+	};
+	for (&(effects, fill), (_, differences)) in filled_cases.iter().zip(tiles) {
+		let worst = differences.into_iter().max().unwrap_or_default();
+		assert!(worst <= 3, "{effects:?} at fill {fill} differs from the GPU by up to {worst} levels");
+	}
+
+	// A square wider than it's tall, bending into arcs that are circles in its own units
+	let on_oblong = square_on(DAffine2::from_scale(DVec2::new(50., 30.)));
+	for effect in [
+		warp(Arc, 40., 0., 0., false, on_oblong),
+		warp(Bulge, 35., 0., 0., true, on_oblong),
+		warp(Twist, 40., 0., 0., false, on_oblong),
+	] {
+		let Some(worst) = gpu_and_cpu_difference(patterned_raster_sized(55., UVec2::new(50, 30), std::slice::from_ref(&effect), 1.), UVec2::new(160, 160)) else {
+			return;
+		};
+		assert!(worst <= 3, "{effect:?} on a raster 50 by 30 differs from the GPU by up to {worst} levels");
+	}
+
+	// Where the patch folds over itself, the GPU shows the sheet turned over on top as the CPU does, so only the texels along its creases differ.
+	// The wave's square is nudged off the texel grid, since the side its turned-over part ends at, which fades only outward, otherwise runs exactly through texel centers that roundoff splits between layers.
+	let nudged = DAffine2::from_translation(DVec2::new(0.3, 0.18)) * on_image;
+	for effect in [
+		warp(Wave, 100., 100., 100., false, nudged),
+		warp(Fisheye, 100., 0., 0., false, on_image),
+		warp(ShellLower, -100., 0., 0., false, on_image),
+	] {
+		let Some(differences) = gpu_and_cpu_differences_in_view(patterned_raster(55., std::slice::from_ref(&effect), 1.), UVec2::new(160, 160), DAffine2::IDENTITY) else {
+			return;
+		};
+		let differing = differences.iter().filter(|&&difference| difference > 3).count();
+		assert!(differing <= 8, "{effect:?} differs from the GPU by over 3 levels at {differing} texels");
+	}
+
+	// Only the right part of the warped content in view reads the part of the content left of the view, which the patch carries there.
+	// Premultiplied, so a faint pixel's colors don't magnify roundoff.
+	let partial_cases = [
+		vec![warp(Arc, 60., 0., 0., false, on_image)],
+		vec![warp(Twist, 70., 0., 0., false, on_image)],
+		vec![shadow.clone(), warp(Flag, 40., 0., 0., false, on_image)],
+	];
+	for effects in partial_cases {
+		use rendering::{Render, RenderParams};
+
+		let graphic = graphic_types::Graphic::RasterCPU(Box::new(patterned_raster(20., &effects, 1.)));
+		let graphic = &graphic;
+		let draw = |offset: f64| move |scene: &mut VelloSceneBuilder| graphic.render_to_vello(scene, DAffine2::from_translation(DVec2::new(-offset, 0.)), &RenderParams::default());
+		let Some(whole) = render(UVec2::new(96, 96), draw(0.)) else { return };
+		let Some(part) = render(UVec2::new(32, 96), draw(56.)) else { return };
+		let premultiplied = |[red, green, blue, alpha]: [u8; 4]| [red, green, blue].map(|channel| channel as f32 * alpha as f32 / 255.).into_iter().chain([alpha as f32]);
+		for y in 0..96 {
+			for x in 0..32 {
+				let (expected, actual) = (pixel(&whole, UVec2::new(96, 96), x + 56, y), pixel(&part, UVec2::new(32, 96), x, y));
+				let difference = premultiplied(expected)
+					.zip(premultiplied(actual))
+					.map(|(expected, actual)| (expected - actual).abs())
+					.fold(0., f32::max);
+				assert!(difference <= 1.5, "{effects:?} at ({x}, {y}) shows {actual:?} rather than {expected:?}");
+			}
+		}
+	}
+
+	// Upright and turned a quarter, viewed at twice the size so the content's pixels land on the render's
+	let upright = DAffine2::from_translation(DVec2::splat(27.)) * DAffine2::from_scale(DVec2::splat(25.));
+	let turned = DAffine2::from_translation(DVec2::new(52., 27.)) * DAffine2::from_angle(std::f64::consts::FRAC_PI_2) * DAffine2::from_scale(DVec2::splat(25.));
+	for placement in [upright, turned] {
+		for effect in [warp(Arc, 40., 0., 0., false, on_image), warp(Rise, -35., 10., 0., true, on_image)] {
+			let item = patterned_raster(0., std::slice::from_ref(&effect), 1.).with_attribute(ATTR_TRANSFORM, placement);
+			let Some(worst) = gpu_and_cpu_difference_in_view(item, UVec2::new(160, 160), DAffine2::from_scale(DVec2::splat(2.))) else {
+				return;
+			};
+			assert!(worst <= 3, "{effect:?} differs from the GPU by up to {worst} levels");
+		}
+	}
+}
+
+#[test]
+fn warp_effects_match_on_the_cpu_and_gpu_within_offset_turned_and_slanted_squares() {
+	use glam::DVec2;
+	use graphic_types::{EffectOperation, WarpStyle};
+
+	// Within the image 50 pixels across, measured from its corner: a square smaller than it toward its bottom right, an oblong one turned about its middle, and one slanted
+	let offset = DAffine2::from_translation(DVec2::new(32., 30.)) * DAffine2::from_scale(DVec2::new(24., 18.));
+	let turned = DAffine2::from_translation(DVec2::new(25., 26.)) * DAffine2::from_angle(0.6) * DAffine2::from_scale(DVec2::new(40., 24.));
+	let slanted = DAffine2::from_translation(DVec2::new(24., 26.)) * DAffine2::from_cols_array(&[40., 0., 12., 24., 0., 0.]);
+	let warps = |transform| {
+		[
+			warp_effect(WarpStyle::Arc, 50., transform),
+			warp_effect(WarpStyle::Flag, -40., transform),
+			warp_effect(WarpStyle::Twist, 60., transform),
+			warp_effect(WarpStyle::Fisheye, 50., transform),
+			EffectOperation::Warp {
+				style: WarpStyle::Rise,
+				bend: -35.,
+				horizontal_distortion: 20.,
+				vertical_distortion: -15.,
+				vertical: true,
+				transform,
+			},
+		]
+	};
+	// All of them side by side in one render
+	let cases: Vec<_> = [offset, turned, slanted]
+		.into_iter()
+		.flat_map(warps)
+		.flat_map(|warp| [1., 0.5].map(|fill| (warp.clone(), fill)))
+		.collect();
+	let items = cases.iter().map(|(warp, fill)| patterned_raster(55., std::slice::from_ref(warp), *fill)).collect();
+	let Some(tiles) = gpu_tiles_and_cpu_differences(items, UVec2::new(160, 160), 6) else {
+		return;
+	};
+	for ((warp, fill), (_, differences)) in cases.iter().zip(tiles) {
+		let worst = differences.into_iter().max().unwrap_or_default();
+		assert!(worst <= 3, "{warp:?} at fill {fill} differs from the GPU by up to {worst} levels");
+	}
+}
+
+/// Content of one `color` 60 by 40 pixels, one to each document unit, bent by a Warp of the `style` and `bend` within the square its `transform` places, if any.
+fn one_color_raster(
+	color: core_types::Color,
+	warp: Option<(graphic_types::WarpStyle, f64, DAffine2)>,
+) -> core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>> {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, stamp_effect};
+
+	let mut item = Item::new_from_element(Raster::new_cpu(Image::new(60, 40, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(glam::DVec2::new(60., 40.)));
+	if let Some((style, bend, transform)) = warp {
+		stamp_effect(&mut item, Effect::new(&warp_effect(style, bend, transform)));
+	}
+	item
+}
+
+/// How much of the pixel with its corner at `pixel` a Warp's square that `placement` places (from -0.5 to 0.5, at a pixel per unit) covers, fading across its sides as a side the warp keeps in place does.
+fn warp_square_coverage(placement: DAffine2, pixel: glam::DVec2) -> f64 {
+	use graphic_types::resampling::{warp_frame, warp_half_fade};
+
+	let Some(square) = warp_frame(placement, DAffine2::IDENTITY) else { return 0. };
+	let (local, half, half_fade) = (square.pixels_to_local().transform_point2(pixel + 0.5), square.size / 2., warp_half_fade(&square));
+	(0.5 + (half - local.abs()) / (2. * half_fade)).clamp(glam::DVec2::ZERO, glam::DVec2::ONE).element_product()
+}
+
+#[test]
+fn warp_effects_leave_the_content_as_it_is_along_sides_they_keep_in_place_at_any_squeeze_and_offset() {
+	use glam::DVec2;
+	use graphic_types::WarpStyle;
+	use graphic_types::warp::Warp;
+
+	// Content of one color within a square 39 by 19 at two offsets and at a scale between pixels, and within squares slanted and turned off the pixel grid, which fisheyes, waves, and twists bend
+	// both ways, either side of where fisheyes squeeze the content nearly flat, past where they fold, and farther, keeping all four sides in place. The CPU's sweep covers their whole range.
+	let size = UVec2::new(64, 44);
+	let bends = [-60., 40., 59., 60., 67., 76., 100.];
+	let placements = [
+		DAffine2::from_cols_array(&[39., 0., 0., 19., 30., 20.]),
+		DAffine2::from_cols_array(&[39., 0., 0., 19., 30.5, 20.25]),
+		DAffine2::from_cols_array(&[42.5, 0., 0., 20.75, 30.25, 20.375]),
+		DAffine2::from_cols_array(&[24., 0., 16., 14., 30.3, 20.6]),
+		DAffine2::from_translation(DVec2::new(30.4, 20.15)) * DAffine2::from_angle(0.5) * DAffine2::from_scale(DVec2::new(30., 14.)),
+	];
+	let cases: Vec<_> = [WarpStyle::Fisheye, WarpStyle::Wave, WarpStyle::Twist]
+		.into_iter()
+		.flat_map(|style| bends.into_iter().flat_map(move |bend| placements.map(|placement| (style, bend, placement))))
+		.collect();
+
+	// All the cases side by side in one render for each color
+	for color in [core_types::Color::WHITE, core_types::Color::from_rgbaf32_unchecked(1., 1., 1., 0.5)] {
+		let items = cases.iter().map(|&(style, bend, placement)| one_color_raster(color, Some((style, bend, placement)))).collect();
+		let Some(tiles) = gpu_tiles_and_cpu_differences(items, size, 15) else { return };
+
+		for (&(style, bend, placement), (warped, differences)) in cases.iter().zip(tiles) {
+			let offset = placement.translation;
+
+			// Whether the patch turns over anywhere
+			let warp = Warp {
+				style,
+				bend: bend / 100.,
+				horizontal_distortion: 0.,
+				vertical_distortion: 0.,
+				vertical: false,
+			};
+			let mesh = warp.mesh(DVec2::new(placement.matrix2.x_axis.length(), placement.matrix2.y_axis.length()));
+			let folds = (0..65 * 65).any(|index| {
+				let [_, along_s, along_t] = mesh.point_and_tangents(DVec2::new((index % 65) as f64, (index / 65) as f64) / 64.);
+				along_s.perp_dot(along_t) <= 1e-9
+			});
+
+			// Where the patch doesn't fold, it shows the content within the square, clear past it, and the content faded by the square's coverage across its sides.
+			// Where it folds, the layers of opaque content cover at least that much.
+			for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+				let expected = warp_square_coverage(placement, DVec2::new(x as f64, y as f64)) as f32 * color.a() * 255.;
+				let alpha = pixel(&warped, size, x, y)[3] as f32;
+				if !folds {
+					assert!(
+						(alpha - expected).abs() <= 1.,
+						"{style:?} at {bend} placed at {offset}, {color:?}, shows alpha {alpha} rather than {expected} at ({x}, {y})"
+					);
+				} else if color.a() == 1. {
+					assert!(alpha >= expected - 1., "{style:?} at {bend} placed at {offset} shows alpha {alpha}, short of {expected} at ({x}, {y})");
+				}
+			}
+
+			// Around each corner, it matches the CPU, which matches a supersampled reference there
+			let corners = [DVec2::splat(-0.5), DVec2::new(0.5, -0.5), DVec2::new(-0.5, 0.5), DVec2::splat(0.5)].map(|corner| placement.transform_point2(corner));
+			for pixel in corners
+				.into_iter()
+				.flat_map(|corner| (0..9).map(move |index| (corner - 1.5).floor() + DVec2::new((index % 3) as f64, (index / 3) as f64)))
+			{
+				let difference = differences[(pixel.y as u32 * size.x + pixel.x as u32) as usize];
+				assert!(
+					difference <= 2,
+					"{style:?} at {bend} placed at {offset}, {color:?}, differs from the CPU by {difference} levels at {pixel}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn warp_effects_with_folds_out_past_a_side_clear_what_lies_outside_the_square_beneath_them() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Opaque rows 60 pixels wide down to just above a square's top side, and clear rows below, which a fisheye folds out over the rows above
+	let mut image = Image::new(60, 40, core_types::Color::TRANSPARENT);
+	image.data[..10 * 60].fill(core_types::Color::WHITE);
+	let mut item = Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(60., 40.)));
+	stamp_effect(
+		&mut item,
+		Effect::new(&warp_effect(WarpStyle::Fisheye, 100., DAffine2::from_cols_array(&[39., 0., 0., 19., 30.5, 20.]))),
+	);
+	let graphic = Graphic::RasterCPU(Box::new(item));
+
+	let size = UVec2::new(60, 40);
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The fold carries only the square's clear content, and the rows above clear
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let alpha = pixel(&pixels, size, x, y)[3];
+		assert!(alpha <= 1, "({x}, {y}) shows alpha {alpha}");
+	}
+}
+
+#[test]
+fn warp_effects_clear_content_well_outside_the_bent_square() {
+	use glam::DVec2;
+	use graphic_types::warp::Warp;
+	use graphic_types::{Graphic, WarpStyle};
+	use rendering::{Render, RenderParams};
+
+	// Opaque content 60 by 40 pixels, within which a flag bends a square 30 by 20 at its middle
+	let size = UVec2::new(60, 40);
+	let placement = DAffine2::from_cols_array(&[30., 0., 0., 20., 30., 20.]);
+	let graphic = Graphic::RasterCPU(Box::new(one_color_raster(core_types::Color::WHITE, Some((WarpStyle::Flag, 40., placement)))));
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The pixels within two and a half of where the patch carries the square, past which its edge's fade and its fringe's miters reach nothing
+	let warp = Warp {
+		style: WarpStyle::Flag,
+		bend: 0.4,
+		horizontal_distortion: 0.,
+		vertical_distortion: 0.,
+		vertical: false,
+	};
+	let (mesh, to_pixels) = (warp.mesh(DVec2::new(30., 20.)), placement * DAffine2::from_translation(DVec2::splat(-0.5)));
+	let mut near = vec![false; (size.x * size.y) as usize];
+	for index in 0..201 * 201 {
+		let point = to_pixels.transform_point2(mesh.point(DVec2::new((index % 201) as f64, (index / 201) as f64) / 200.));
+		for (x, y) in (-3..=3).flat_map(|y| (-3..=3).map(move |x| (x, y))) {
+			let pixel = (point - 0.5).round() + DVec2::new(x as f64, y as f64);
+			if (pixel + 0.5).distance(point) <= 2.5 && pixel.cmpge(DVec2::ZERO).all() && pixel.x < size.x as f64 && pixel.y < size.y as f64 {
+				near[(pixel.y as u32 * size.x + pixel.x as u32) as usize] = true;
+			}
+		}
+	}
+
+	// All else is clear, though the content was opaque there
+	let far: Vec<u32> = (0..size.x * size.y).filter(|&index| !near[index as usize]).collect();
+	assert!(far.len() > 1000, "only {} pixels lie far from the patch", far.len());
+	for index in far {
+		let alpha = pixel(&pixels, size, index % size.x, index / size.x)[3];
+		assert!(alpha == 0, "({}, {}) shows alpha {alpha}", index % size.x, index / size.x);
+	}
+}
+
+/// For fish bent far within a square that `placement` places on opaque content `content` pixels across, both ways and turned, and placed at zooms between pixels,
+/// the alphas the GPU renders at the pixels of each fish's body (the half of the square nearer the side it bends out from, where it doesn't fold) farther than `margin` from the curves its sides bend into.
+fn warp_fish_body_alphas(content: UVec2, placement: DAffine2, margin: f64) -> Option<Vec<(f64, bool, f64, glam::DVec2, u8)>> {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::warp::Warp;
+	use graphic_types::{Effect, EffectOperation, WarpStyle, stamp_effect};
+
+	// Each fish stamped on the content, which is then placed at its zoom, as a view between pixels would show it
+	let cases: Vec<(f64, bool, f64)> = [60., 80., 100.]
+		.into_iter()
+		.flat_map(|bend| [false, true].into_iter().flat_map(move |vertical| [0.91, 1.09, 1.37].map(move |zoom| (bend, vertical, zoom))))
+		.collect();
+	let view = |zoom: f64| DAffine2::from_translation(DVec2::new(40.3, 60.2)) * DAffine2::from_scale(DVec2::splat(zoom));
+	let items: Vec<_> = (cases.iter())
+		.map(|&(bend, vertical, zoom)| {
+			let unplaced = DAffine2::from_scale(content.as_dvec2());
+			let mut item = Item::new_from_element(Raster::new_cpu(Image::new(content.x, content.y, core_types::Color::WHITE))).with_attribute(ATTR_TRANSFORM, unplaced);
+			let fish = EffectOperation::Warp {
+				style: WarpStyle::Fish,
+				bend,
+				horizontal_distortion: 0.,
+				vertical_distortion: 0.,
+				vertical,
+				transform: placement,
+			};
+			stamp_effect(&mut item, Effect::new(&fish));
+			item.with_attribute(ATTR_TRANSFORM, view(zoom) * unplaced)
+		})
+		.collect();
+	let tile = UVec2::new(240, 260);
+	let tiles = gpu_tiles(&items, tile, 6)?;
+
+	let mut alphas = Vec::new();
+	for (&(bend, vertical, zoom), pixels) in cases.iter().zip(&tiles) {
+		let warp = Warp {
+			style: WarpStyle::Fish,
+			bend: bend / 100.,
+			horizontal_distortion: 0.,
+			vertical_distortion: 0.,
+			vertical,
+		};
+		let mesh = warp.mesh(DVec2::new(placement.matrix2.x_axis.length(), placement.matrix2.y_axis.length()));
+		let to_pixels = view(zoom) * placement * DAffine2::from_translation(DVec2::splat(-0.5));
+		let sides: Vec<DVec2> = (0..=400)
+			.flat_map(|index| {
+				let t = index as f64 / 400.;
+				[DVec2::new(0., t), DVec2::new(1., t), DVec2::new(t, 0.), DVec2::new(t, 1.)]
+			})
+			.map(|uv| to_pixels.transform_point2(mesh.point(uv)))
+			.collect();
+
+		for index in 0..101 * 101 {
+			let across = DVec2::new((index % 101) as f64 / 200., (index / 101) as f64 / 100.);
+			let uv = if vertical { DVec2::new(across.y, across.x) } else { across };
+			let texel = to_pixels.transform_point2(mesh.point(uv)).floor();
+			let within_tile = texel.cmpge(DVec2::ZERO).all() && texel.x < tile.x as f64 && texel.y < tile.y as f64;
+			if within_tile && sides.iter().all(|side| side.distance(texel + 0.5) >= margin) {
+				alphas.push((bend, vertical, zoom, texel, pixel(pixels, tile, texel.x as u32, texel.y as u32)[3]));
+			}
+		}
+	}
+	Some(alphas)
+}
+
+#[test]
+fn warp_effects_bending_far_leave_no_holes_within_their_patch_at_any_zoom() {
+	// Opaque content just the size of the square, so its own edge fades where the zoom stretches it, yet nowhere within the body is anything like a hole
+	let Some(alphas) = warp_fish_body_alphas(UVec2::new(60, 40), DAffine2::from_cols_array(&[60., 0., 0., 40., 30., 20.]), 3.) else {
+		return;
+	};
+	for (bend, vertical, zoom, texel, alpha) in alphas {
+		assert!(alpha >= 192, "the fish at {bend}, vertical {vertical}, at zoom {zoom}, shows alpha {alpha} at {texel}");
+	}
+}
+
+#[test]
+fn warp_effects_bending_far_keep_opaque_content_opaque_within_their_patch_at_any_zoom() {
+	// Opaque content reaching 20 pixels past the square on each side, so each pixel within the body reads only opaque content
+	let Some(alphas) = warp_fish_body_alphas(UVec2::new(100, 80), DAffine2::from_cols_array(&[60., 0., 0., 40., 50., 40.]), 2.) else {
+		return;
+	};
+	for (bend, vertical, zoom, texel, alpha) in alphas {
+		assert!(alpha >= 254, "the fish at {bend}, vertical {vertical}, at zoom {zoom}, shows alpha {alpha} at {texel}");
+	}
+}
+
+#[test]
+fn warp_effects_with_sides_curving_sharply_toward_a_pixel_fade_it() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Opaque content past a square 10 by 200 that a flag waves far, so its top side's crest curves tightly past the pixel (28, 87), a third of a pixel within it, as on the CPU
+	let size = UVec2::new(80, 500);
+	let mut item = Item::new_from_element(Raster::new_cpu(Image::new(size.x, size.y, core_types::Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size.as_dvec2()));
+	stamp_effect(
+		&mut item,
+		Effect::new(&warp_effect(WarpStyle::Flag, 100., DAffine2::from_cols_array(&[10., 0., 0., 200., 25.625, 300.75]))),
+	);
+	let graphic = Graphic::RasterCPU(Box::new(item));
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	let alpha = pixel(&pixels, size, 28, 87)[3];
+	assert!(alpha.abs_diff(212) <= 4, "the pixel shows alpha {alpha}");
+}
+
+#[test]
+fn warp_effects_of_fisheyes_squeezing_the_content_nearly_flat_against_a_side_keep_it_seamless() {
+	use graphic_types::{Graphic, WarpStyle};
+	use rendering::{Render, RenderParams};
+
+	// Opaque content past a square with its top side three quarters of the way down a row of pixels, against which fisheyes squeeze the content nearly flat
+	let size = UVec2::new(60, 40);
+	for bend in [59., 60.] {
+		let transform = DAffine2::from_cols_array(&[39., 0., 0., 19., 30.5, 20.25]);
+		let graphic = Graphic::RasterCPU(Box::new(one_color_raster(core_types::Color::WHITE, Some((WarpStyle::Fisheye, bend, transform)))));
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+			let (alpha, expected) = (pixel(&pixels, size, x, y)[3] as f64, warp_square_coverage(transform, glam::DVec2::new(x as f64, y as f64)) * 255.);
+			assert!((alpha - expected).abs() <= 1., "bent {bend}, ({x}, {y}) shows alpha {alpha} rather than {expected}");
+		}
+	}
+}
+
+#[test]
+fn warp_effects_within_slanted_squares_keep_the_content_as_it_is_past_corners_they_keep_in_place() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Opaque content past a square slanted to corners an eighth of a turn sharp, off the pixel grid, within which a fisheye keeps the sides in place
+	let size = UVec2::new(120, 80);
+	let transform = DAffine2::from_cols_array(&[40., 0., 40., 40., 61., 40.75]);
+	let mut item = Item::new_from_element(Raster::new_cpu(Image::new(size.x, size.y, core_types::Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size.as_dvec2()));
+	stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Fisheye, 40., transform)));
+	let graphic = Graphic::RasterCPU(Box::new(item));
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+		let (alpha, expected) = (pixel(&pixels, size, x, y)[3] as f64, warp_square_coverage(transform, glam::DVec2::new(x as f64, y as f64)) * 255.);
+		assert!((alpha - expected).abs() <= 1., "({x}, {y}) shows alpha {alpha} rather than {expected}");
+	}
+}
+
+#[test]
+fn warp_effects_of_folds_returning_over_a_side_change_smoothly_as_the_side_moves() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Clear rows down through the one a square's top side runs through the middle of, and opaque rows below, which a fisheye folds out over the clear rows and back
+	let size = UVec2::new(60, 40);
+	let alpha_at = |down: f64| {
+		let mut image = Image::new(size.x, size.y, core_types::Color::WHITE);
+		image.data[..11 * 60].fill(core_types::Color::TRANSPARENT);
+		let mut item = Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(60., 40.)));
+		stamp_effect(
+			&mut item,
+			Effect::new(&warp_effect(WarpStyle::Fisheye, 100., DAffine2::from_cols_array(&[39., 0., 0., 19., 30.5, down]))),
+		);
+		let graphic = Graphic::RasterCPU(Box::new(item));
+		render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())).map(|pixels| pixel(&pixels, size, 30, 10)[3])
+	};
+
+	// Moving the side a fiftieth of a pixel across the pixel's center moves its fade only as far
+	let (Some(above), Some(below)) = (alpha_at(19.99), alpha_at(20.01)) else { return };
+	assert!(above.abs_diff(below) <= 8, "the pixel's alpha jumps from {above} to {below}");
+}
+
+#[test]
+fn warp_effects_carry_nothing_wholly_outside_a_slanted_or_turned_square() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Clear content, one pixel to each document unit, but for an opaque pixel just above the top side of a slanted square, which an upper arc raises past where the pixel lies,
+	// or just above the top corner of a square turned an eighth, which an arc bends far around
+	let cases = [
+		(UVec2::new(80, 40), UVec2::new(30, 9), WarpStyle::ArcUpper, 50., [40., 0., 40., 4., 50., 12.]),
+		(UVec2::new(80, 60), UVec2::new(40, 9), WarpStyle::Arc, 80., [20., 20., -20., 20., 40.5, 30.01]),
+	];
+	for (size, opaque, style, bend, transform) in cases {
+		let mut image = Image::new(size.x, size.y, core_types::Color::TRANSPARENT);
+		image.data[(opaque.y * size.x + opaque.x) as usize] = core_types::Color::WHITE;
+		let mut item = Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size.as_dvec2()));
+		stamp_effect(&mut item, Effect::new(&warp_effect(style, bend, DAffine2::from_cols_array(&transform))));
+		let graphic = Graphic::RasterCPU(Box::new(item));
+
+		// The patch carries none of the pixel anywhere, and the pixel clears where it lies
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+			let alpha = pixel(&pixels, size, x, y)[3];
+			assert!(alpha <= 1, "{style:?} shows alpha {alpha} at ({x}, {y})");
+		}
+	}
+}
+
+#[test]
+fn warp_effects_within_squares_far_smaller_than_a_pixel_match_on_the_cpu_and_gpu() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+	// Opaque white 25 pixels across stretched to 2500 units and viewed at a hundredth of that, twisted within a square one unit across at its middle
+	let mut item = Item::new_from_element(Raster::new_cpu(Image::new(25, 25, core_types::Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(2500.)));
+	stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Twist, 80., DAffine2::from_translation(DVec2::splat(1275.)))));
+
+	let Some(worst) = gpu_and_cpu_difference_in_view(item, UVec2::splat(64), DAffine2::from_scale(DVec2::splat(0.01))) else {
+		return;
+	};
+	assert!(worst <= 3, "the GPU differs from the CPU by up to {worst} levels");
+}
+
+#[test]
+fn warp_effects_within_the_identity_or_a_collapsed_transform_clear_all_but_a_pixel_or_two() {
+	use glam::DVec2;
+	use graphic_types::WarpStyle;
+	use rendering::{Render, RenderParams};
+
+	let size = UVec2::new(160, 160);
+	let draw = |effects: &[graphic_types::EffectOperation]| {
+		let graphic = graphic_types::Graphic::RasterCPU(Box::new(patterned_raster(55., effects, 1.)));
+		render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))
+	};
+
+	// The identity is a square 1 across at the image's corner (55, 55), clearing all a pixel or two from it, and a square collapsed onto a line clears everything
+	let collapsed = DAffine2::from_scale(DVec2::new(50., 0.));
+	for (transform, reach) in [(DAffine2::IDENTITY, 2.), (collapsed, 0.)] {
+		for warp in [WarpStyle::Arc, WarpStyle::Twist, WarpStyle::Squeeze].map(|style| warp_effect(style, 80., transform)) {
+			let Some(warped) = draw(std::slice::from_ref(&warp)) else { return };
+			for (x, y) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (x, y))) {
+				if (DVec2::new(x as f64 + 0.5, y as f64 + 0.5) - 55.).abs().max_element() <= reach {
+					continue;
+				}
+				let alpha = pixel(&warped, size, x, y)[3];
+				assert!(alpha == 0, "{warp:?} shows alpha {alpha} at ({x}, {y})");
+			}
+
+			let Some(worst) = gpu_and_cpu_difference(patterned_raster(55., std::slice::from_ref(&warp), 1.), size) else {
+				return;
+			};
+			assert!(worst <= 3, "{warp:?} differs from the GPU by up to {worst} levels");
+		}
+	}
+}
+
+#[test]
+fn warp_effects_on_squares_turned_since_an_earlier_warp_match_on_the_cpu_and_gpu() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, WarpStyle, stamp_effect};
+
+	// A banner of 160 by 40 pixels, one to each document unit, of colors varying across it
+	let banner = UVec2::new(160, 40);
+	let data: Vec<_> = (0..banner.x * banner.y)
+		.map(|index| {
+			let (x, y) = ((index % banner.x) as f32 + 0.5, (index / banner.x) as f32 + 0.5);
+			core_types::Color::from_gamma_srgb_channels(x / banner.x as f32, y / banner.y as f32, (x * 0.2).sin() * 0.5 + 0.5, 1.)
+		})
+		.collect();
+	let image = Image {
+		width: banner.x,
+		height: banner.y,
+		data,
+	};
+
+	// An arc within a square on the banner bends it far above its top side, then a transform turns it off the document's axes.
+	// A flag within a square on the turned banner, stamped after the turn, starts a run of its own.
+	for degrees in [45_f64, 30., -60.] {
+		let turn = DAffine2::from_angle(degrees.to_radians());
+		let stamped = DAffine2::from_scale(banner.as_dvec2());
+		let mut item = Item::new_from_element(Raster::new_cpu(image.clone())).with_attribute(ATTR_TRANSFORM, stamped);
+		stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Arc, 50., square_on(stamped))));
+		let mut item = item.with_attribute(ATTR_TRANSFORM, turn * stamped);
+		stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Flag, 30., square_on(turn * stamped))));
+
+		// Viewed turned back, so the content's pixels land on the render's
+		let view = DAffine2::from_translation(DVec2::new(48., 64.)) * turn.inverse();
+		let Some(worst) = gpu_and_cpu_difference_in_view(item, UVec2::new(256, 136), view) else {
+			return;
+		};
+		assert!(worst <= 3, "turned {degrees} degrees, the flag differs from the GPU by up to {worst} levels");
+	}
+}
+
+#[test]
+fn radial_blurs_spin_all_that_earlier_warps_bent_past_a_frame_turned_or_scaled_since() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::Item;
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, RadialBlurMethod, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// A banner of 300 by 30 pixels, one to each document unit once placed, of colors varying across it
+	let banner = UVec2::new(300, 30);
+	let data: Vec<_> = (0..banner.x * banner.y)
+		.map(|index| {
+			let (x, y) = ((index % banner.x) as f32 + 0.5, (index / banner.x) as f32 + 0.5);
+			core_types::Color::from_gamma_srgb_channels(x / banner.x as f32, y / banner.y as f32, (x * 0.2).sin() * 0.5 + 0.5, 1.)
+		})
+		.collect();
+
+	// An arc within a square on the banner bends it into a half ring where it spans `stamped_size`, then it's placed by `placement`, and a spin about a point past its end stamped after starts a run of its own
+	let bent_and_spun = |stamped_size: DVec2, placement: DAffine2| {
+		let image = Image {
+			width: banner.x,
+			height: banner.y,
+			data: data.clone(),
+		};
+		let mut item = Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(stamped_size));
+		stamp_effect(&mut item, Effect::new(&warp_effect(WarpStyle::Arc, 100., square_on(DAffine2::from_scale(stamped_size)))));
+		let mut item = item.with_attribute(ATTR_TRANSFORM, placement);
+		stamp_effect(
+			&mut item,
+			Effect::new(&EffectOperation::RadialBlur {
+				method: RadialBlurMethod::Spin,
+				amount: 45.,
+				transform: DAffine2::from_translation(placement.transform_point2(DVec2::new(1.5, 0.5))),
+				gamma: false,
+			}),
+		);
+		item
+	};
+	let size = banner.as_dvec2();
+
+	// Scaled twice as large and turned a half since, its pixels still land on the render's, so the CPU and GPU match throughout
+	let scaled = bent_and_spun(size / 2., DAffine2::from_angle(std::f64::consts::PI) * DAffine2::from_scale(size));
+	let Some(worst) = gpu_and_cpu_difference_in_view(scaled, UVec2::new(440, 520), DAffine2::from_translation(DVec2::new(380., 240.))) else {
+		return;
+	};
+	assert!(worst <= 3, "scaled and turned a half, the spin differs from the GPU by up to {worst} levels");
+
+	// Turned 60 degrees since, the GPU shows the smear wherever the CPU's image drawn plainly does
+	let turned = bent_and_spun(size, DAffine2::from_angle(60_f64.to_radians()) * DAffine2::from_scale(size));
+	let (render_size, view) = (UVec2::new(560, 460), DAffine2::from_translation(DVec2::new(200., 100.)));
+	let warped = Graphic::RasterCPU(Box::new(turned.clone()));
+	let Some(gpu) = render_in_view(render_size, view, |scene| warped.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	let evaluated = Graphic::RasterCPU(Box::new(raster_kernels::evaluate_raster_effects(turned)));
+	let Some(cpu) = render_in_view(render_size, view, |scene| evaluated.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	let alpha = |pixels: &[[u8; 4]], index: u32| pixel(pixels, render_size, index % render_size.x, index / render_size.x)[3];
+	let missing = (0..render_size.x * render_size.y).filter(|&index| alpha(&cpu, index) >= 8 && alpha(&gpu, index) == 0).count();
+	assert!(missing <= 2, "turned 60 degrees, {missing} pixels of the smear are missing on the GPU");
+}
+
+#[test]
+fn warp_effects_clear_what_earlier_effects_paint_past_a_slanted_square() {
+	use core_types::ATTR_TRANSFORM;
+	use glam::{DMat2, DVec2};
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Content slanted 45 degrees within a square on it, casting a sharp shadow 20 units down, past the square's slanted bottom side
+	let slant = DMat2::from_cols(DVec2::new(100., 0.), DVec2::new(100., 100.));
+	let skewed = DAffine2::from_translation(DVec2::new(20., 10.)) * DAffine2::from_mat2(slant);
+	let shadow = drop_shadow(core_types::Color::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 1.), DVec2::new(0., 20.), 0., 0.);
+	let flag = warp_effect(WarpStyle::Flag, 0.25, square_on(DAffine2::from_mat2(slant)));
+
+	// The shadow alone, and with a flag too slight to move the content more than a pixel
+	let size = UVec2::new(240, 160);
+	let draw = |effects: &[graphic_types::EffectOperation]| {
+		let mut item = patterned_raster(0., &[], 1.).with_attribute(ATTR_TRANSFORM, skewed);
+		effects.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+		let graphic = Graphic::RasterCPU(Box::new(item));
+		render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))
+	};
+	let (Some(alone), Some(flagged)) = (draw(std::slice::from_ref(&shadow)), draw(&[shadow.clone(), flag])) else {
+		return;
+	};
+
+	// Wherever the shadow alone shows well within the slanted square, so does the flagged one, and wherever it shows well past the square, the flagged one is clear
+	let alpha = |pixels: &[[u8; 4]], index: u32| pixel(pixels, size, index % size.x, index / size.x)[3];
+	let local = |index: u32| skewed.inverse().transform_point2(DVec2::new((index % size.x) as f64 + 0.5, (index / size.x) as f64 + 0.5));
+	let shown: Vec<u32> = (0..size.x * size.y).filter(|&index| alpha(&alone, index) > 192).collect();
+	let within: Vec<u32> = shown
+		.iter()
+		.copied()
+		.filter(|&index| local(index).cmpgt(DVec2::splat(0.03)).all() && local(index).cmplt(DVec2::splat(0.97)).all())
+		.collect();
+	let past: Vec<u32> = shown
+		.iter()
+		.copied()
+		.filter(|&index| local(index).cmplt(DVec2::splat(-0.03)).any() || local(index).cmpgt(DVec2::splat(1.03)).any())
+		.collect();
+	assert!(past.len() > 500, "only {} pixels of the shadow lie past the slanted square", past.len());
+
+	let missing = within.iter().filter(|&&index| alpha(&flagged, index) < 64).count();
+	assert!(missing <= 2, "{missing} pixels of the content are missing within the slanted square");
+	let kept = past.iter().filter(|&&index| alpha(&flagged, index) > 1).count();
+	assert!(kept == 0, "{kept} pixels of the shadow show past the slanted square");
+}
+
+#[test]
+fn warp_effects_clear_what_a_minimum_grows_past_a_turned_square() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::{ATTR_APPEARANCE, List};
+	use glam::DVec2;
+	use graphic_types::{Appearance, Coverage, Effect, Graphic, Vector, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+	use vello_gpu::kurbo::Shape;
+
+	// An opaque rectangle 200 by 100 turned 45 degrees when its effects were stamped, within a square on it, then left turned or turned back upright,
+	// so a minimum's square leans across the rectangle and grows it past each side by the square's half diagonal
+	let centered = |transform: DAffine2| DAffine2::from_translation(DVec2::splat(200.)) * transform * DAffine2::from_translation(-DVec2::new(100., 50.));
+	let turned = centered(DAffine2::from_angle(std::f64::consts::FRAC_PI_4));
+	let minimum = minimum_maximum(20., MinimumMaximumMode::Minimum);
+	let flag = warp_effect(WarpStyle::Flag, 0.25, DAffine2::from_mat2(turned.matrix2) * square_on(DAffine2::from_scale(DVec2::new(200., 100.))));
+	let size = UVec2::splat(400);
+
+	for placement in [turned, centered(DAffine2::IDENTITY)] {
+		// The grown rectangle alone, and with a flag too slight to move the content more than a pixel
+		let draw = |effects: &[graphic_types::EffectOperation]| {
+			let mut item = Vector::item_from_bezpath(&Rect::new(0., 0., 200., 100.).to_path(0.1));
+			item.set_attribute(
+				ATTR_APPEARANCE,
+				Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(core_types::Color::WHITE))),
+			);
+			item.set_attribute(ATTR_TRANSFORM, turned);
+			effects.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+			item.set_attribute(ATTR_TRANSFORM, placement);
+			let graphic = Graphic::Vector(Box::new(item));
+			render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))
+		};
+		let (Some(alone), Some(flagged)) = (draw(std::slice::from_ref(&minimum)), draw(&[minimum.clone(), flag.clone()])) else {
+			return;
+		};
+
+		// Wherever the grown rectangle alone shows well within the square, so does the flagged one, and wherever it shows well past the square, the flagged one is clear
+		let alpha = |pixels: &[[u8; 4]], index: u32| pixel(pixels, size, index % size.x, index / size.x)[3];
+		let local = |index: u32| placement.inverse().transform_point2(DVec2::new((index % size.x) as f64 + 0.5, (index / size.x) as f64 + 0.5));
+		let shown: Vec<u32> = (0..size.x * size.y).filter(|&index| alpha(&alone, index) > 192).collect();
+		let within: Vec<u32> = shown
+			.iter()
+			.copied()
+			.filter(|&index| local(index).cmpgt(DVec2::splat(3.)).all() && local(index).cmplt(DVec2::new(197., 97.)).all())
+			.collect();
+		let past: Vec<u32> = shown
+			.iter()
+			.copied()
+			.filter(|&index| local(index).cmplt(DVec2::splat(-3.)).any() || local(index).cmpgt(DVec2::new(203., 103.)).any())
+			.collect();
+		assert!(past.len() > 500, "placed at {placement}, only {} pixels of the grown rectangle lie past its square", past.len());
+
+		let missing = within.iter().filter(|&&index| alpha(&flagged, index) < 64).count();
+		assert!(missing <= 2, "placed at {placement}, {missing} pixels of the rectangle are missing within its square");
+		let kept = past.iter().filter(|&&index| alpha(&flagged, index) > 1).count();
+		assert!(kept == 0, "placed at {placement}, {kept} pixels of the grown rectangle show past its square");
+	}
+}
+
+#[test]
+fn warp_effects_leave_what_earlier_warps_bent_before_a_stretch_alike_on_the_cpu_and_gpu() {
+	use core_types::ATTR_TRANSFORM;
+	use glam::DVec2;
+	use graphic_types::{Effect, Graphic, WarpStyle, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	let size = UVec2::new(560, 200);
+
+	// A square bent into an arc within a square on it, then stretched four times as wide, its ends then far past its sides, past the square of a warp stamped after the stretch
+	let stretched = DAffine2::from_translation(DVec2::new(180., 70.)) * DAffine2::from_scale(DVec2::new(200., 50.));
+	let arc = warp_effect(WarpStyle::Arc, 50., square_on(DAffine2::from_scale(DVec2::splat(50.))));
+	for second in [WarpStyle::Flag, WarpStyle::Twist] {
+		let mut item = patterned_raster(0., std::slice::from_ref(&arc), 1.).with_attribute(ATTR_TRANSFORM, stretched);
+		stamp_effect(&mut item, Effect::new(&warp_effect(second, 30., square_on(DAffine2::from_mat2(stretched.matrix2)))));
+
+		// The GPU's warps, beside the CPU's warped image drawn plainly, with pixels four times as wide as the render's
+		let warped = Graphic::RasterCPU(Box::new(item.clone()));
+		let Some(gpu) = render(size, |scene| warped.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		let evaluated = Graphic::RasterCPU(Box::new(raster_kernels::evaluate_raster_effects(item)));
+		let Some(cpu) = render(size, |scene| evaluated.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+
+		// Each shows the content wherever the other does
+		let alpha = |pixels: &[[u8; 4]], index: u32| pixel(pixels, size, index % size.x, index / size.x)[3];
+		let shown_by_one = |index: &u32| (alpha(&gpu, *index) > 192 && alpha(&cpu, *index) < 64) || (alpha(&cpu, *index) > 192 && alpha(&gpu, *index) < 64);
+		let differing = (0..size.x * size.y).filter(shown_by_one).count();
+		assert!(differing <= 2, "after {second:?}, {differing} pixels of the content show on only one of the CPU and GPU");
+	}
+}
+
+#[test]
+fn warp_effects_stretched_after_they_bend_keep_their_bend_stretched() {
+	use core_types::ATTR_TRANSFORM;
+	use glam::DVec2;
+	use graphic_types::{Graphic, WarpStyle};
+	use rendering::{Render, RenderParams};
+
+	// A square 50 across bent into an arc within a square on it, then stretched four times as wide, as a transform after the warp does
+	let arc = warp_effect(WarpStyle::Arc, 50., square_on(DAffine2::from_scale(DVec2::splat(50.))));
+	let stretched = DAffine2::from_translation(DVec2::new(160., 40.)) * DAffine2::from_scale(DVec2::new(200., 50.));
+	let graphic = Graphic::RasterCPU(Box::new(patterned_raster(0., std::slice::from_ref(&arc), 1.).with_attribute(ATTR_TRANSFORM, stretched)));
+	let size = UVec2::new(520, 140);
+	let Some(image) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The square's arcs stretched with it, their ends 0.707 of its width past its sides and their top 0.207 of its height above it
+	let painted = (0..size.x * size.y).filter(|index| pixel(&image, size, index % size.x, index / size.x)[3] > 128);
+	let (left, right, top) = painted.fold((size.x, 0, size.y), |(left, right, top), index| {
+		(left.min(index % size.x), right.max(index % size.x), top.min(index / size.x))
+	});
+	let within = |edge: u32, expected: f64| (edge as f64 - expected).abs() < 3.;
+	assert!(within(left, 18.6) && within(right, 501.4) && within(top, 29.6), "the bend spans {left} to {right} from {top} down");
 }

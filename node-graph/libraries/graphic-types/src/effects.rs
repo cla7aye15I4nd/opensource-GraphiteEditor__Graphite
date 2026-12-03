@@ -8,6 +8,7 @@ use crate::filters::{Convolution, NoiseDistribution};
 use crate::masks::{MaskMode, mask_feather_sigma};
 use crate::parameters::{ParameterVisitor, ReadParameters, WriteParameters};
 use crate::resampling::{DisplaceMode, RadialBlurMethod, WaveType, confines_to_frame};
+use crate::warp::WarpStyle;
 use core_types::ATTR_TRANSFORM;
 use core_types::Color;
 use core_types::blending::BlendMode;
@@ -78,12 +79,18 @@ pub enum EffectKind {
 	Spherize,
 	/// Wraps the content within a square around its center, or unwraps it.
 	PolarCoordinates,
+	/// Bends the content within a box into a preset shape, like an arc, a flag, or a fish.
+	Warp,
 	/// Moves the content by crossing ripples, like the surface of a pond.
 	Ripple,
 	/// Moves the content by undulations of random lengths across and down.
 	Wave,
 	/// Moves each point of the content by how light a map is there.
 	Displace,
+	/// Breaks the content into square cells, each filled with its average color.
+	Pixelate,
+	/// Prints each color channel of the content as dots on its own turned screen, as a press prints ink.
+	ColorHalftone,
 	// The adjustments, which change each color of the content on its own, as their nodes of the same names do
 	Desaturate,
 	GammaCorrection,
@@ -135,9 +142,12 @@ impl std::fmt::Display for EffectKind {
 			Self::Pinch => "Pinch",
 			Self::Spherize => "Spherize",
 			Self::PolarCoordinates => "Polar Coordinates",
+			Self::Warp => "Warp",
 			Self::Ripple => "Ripple",
 			Self::Wave => "Wave",
 			Self::Displace => "Displace",
+			Self::Pixelate => "Pixelate",
+			Self::ColorHalftone => "Color Halftone",
 			Self::Desaturate => "Desaturate",
 			Self::GammaCorrection => "Gamma Correction",
 			Self::MakeOpaque => "Make Opaque",
@@ -516,7 +526,7 @@ impl Effects {
 			if let Some(effect) = self.0.element_mut(index)
 				&& matches!(
 					effect.kind(),
-					EffectKind::RadialBlur | EffectKind::Twirl | EffectKind::Pinch | EffectKind::Spherize | EffectKind::PolarCoordinates
+					EffectKind::RadialBlur | EffectKind::Twirl | EffectKind::Pinch | EffectKind::Spherize | EffectKind::PolarCoordinates | EffectKind::Warp
 				) {
 				let transform = effect.0.attribute_mut_or_insert_default::<DAffine2>("transform");
 				transform.translation += stamped_transform.matrix2 * baked.translation;
@@ -588,8 +598,35 @@ pub(crate) fn collapses(transform: &DAffine2) -> bool {
 	!transform.matrix2.determinant().is_normal()
 }
 
-/// For PSD interop, an outer glow filled with a gradient fades out once its strength before range and contour falls below this.
+/// For PSD interop, an outer glow filled with a gradient or roughened by noise fades out once its strength before range and contour falls below this.
 pub const GRADIENT_GLOW_FADE: f64 = 0.12;
+
+/// The most a glow's alpha reaches where its `raw` strength (before range and contour) is: all of it, or for PSD interop, if it `fades`, no more than its raw strength over [`GRADIENT_GLOW_FADE`].
+pub fn glow_alpha_limit(raw: f64, fades: bool) -> f64 {
+	let limit = raw / GRADIENT_GLOW_FADE;
+	match fades {
+		// A limit that isn't a number would panic each clamp it bounds
+		true if limit.is_nan() => 0.,
+		true => limit.clamp(0., 1.),
+		false => 1.,
+	}
+}
+
+/// The mean of an `alpha` offset by `noise` times a grain uniform from -1 to 1, held from 0 to `limit`, which a pixel spanning a great many cells of grain averages to.
+pub fn expected_grained_alpha(alpha: f64, noise: f64, limit: f64) -> f64 {
+	// Held at none or at the limit across the whole span of the grain, or without one
+	if noise <= 0. || alpha + noise <= 0. || alpha - limit >= noise {
+		return alpha.clamp(0., limit);
+	}
+
+	// Each end the span reaches past moves the mean by the triangle held there over the span, which is no larger than the noise
+	let below = (noise - alpha).max(0.);
+	let above = (alpha - limit + noise).max(0.);
+	alpha + below * (below / (4. * noise)) - above * (above / (4. * noise))
+}
+
+/// How many grain values, spread evenly from -1 to 1, a jittered gradient glow averages its expected color over, enough to follow a smooth gradient within a level.
+pub const JITTER_EXPECTATION_SAMPLES: usize = 32;
 
 /// How many evenly spaced samples of a glow's or outline's gradient the renderers look its colors up in, enough to follow it within a level.
 pub const GRADIENT_TABLE_SIZE: usize = 256;
@@ -630,11 +667,11 @@ impl GlowFill {
 		}
 	}
 
-	/// Whether the fill paints nothing anywhere.
-	pub fn is_invisible(&self) -> bool {
+	/// Whether the fill paints nothing anywhere, even with a glow's `noise` percentage, which raises a transparent gradient's alpha (but not its opacity or a solid color's).
+	pub fn is_invisible(&self, noise: f64) -> bool {
 		match self {
 			Self::Solid(color) => color.a() <= 0.,
-			Self::Gradient { visible, opacity, .. } => !visible || *opacity <= 0.,
+			Self::Gradient { visible, opacity, .. } => (!visible && noise == 0.) || *opacity <= 0.,
 		}
 	}
 
@@ -645,17 +682,77 @@ impl GlowFill {
 		Some((samples, *opacity))
 	}
 
+	/// How much each sample of a glow's grain offsets its alpha and moves its gradient's color, from its `noise` and `jitter` percentages, or `None` if the grain changes nothing.
+	pub fn grain_amounts(&self, noise: f64, jitter: f64) -> Option<[f64; 2]> {
+		// Only a gradient has colors to move
+		let jitter = if matches!(self, Self::Gradient { .. }) { jitter } else { 0. };
+		let amounts = [noise / 100., jitter / 100.];
+
+		(amounts != [0.; 2]).then_some(amounts)
+	}
+
 	/// The color with its alpha that a glow paints where its `strength` is, after its range and contour, given its `raw` strength before them.
-	/// For PSD interop, a gradient's own alpha is the glow's, which an outer glow (if `fades`) fades out by as its raw strength nears none.
+	/// For PSD interop, a gradient's own alpha is the glow's, held under [`glow_alpha_limit`] if the glow `fades` (as an outer one filled with a gradient or noise does).
 	pub fn color_at(&self, strength: f64, raw: f64, fades: bool) -> Color {
-		match self {
-			Self::Solid(color) => color.with_alpha(color.a() * strength as f32),
-			Self::Gradient { evaluator, opacity, .. } => {
-				let color = evaluator.evaluate(1. - strength);
-				let fade = if fades { (raw / GRADIENT_GLOW_FADE).min(1.) } else { 1. };
-				color.with_alpha(color.a().min(fade as f32) * opacity)
+		self.grained_color_at(strength, raw, fades, [0.; 2], &[0.], 1.)
+	}
+
+	/// The color with its alpha that a glow roughened by grain paints where its `strength` is, as [`Self::color_at`] describes, from the grain's `samples` across the pixel, each from -1 to 1.
+	/// For PSD interop, each sample adds the noise of `amounts` times itself to the alpha before it's held, and moves a gradient's color (but not its alpha) the jitter times itself toward its start.
+	/// The pixel averages its samples, with their color and alpha's deviation from their expected values scaled by `deviation_scale`, for a pixel spanning more grain than it samples.
+	pub fn grained_color_at(&self, strength: f64, raw: f64, fades: bool, [noise, jitter]: [f64; 2], samples: &[f64], deviation_scale: f64) -> Color {
+		let limit = glow_alpha_limit(raw, fades);
+		let (clean, opacity) = match self {
+			Self::Solid(color) => (color.with_alpha(strength as f32), color.a()),
+			Self::Gradient { evaluator, opacity, .. } => (evaluator.evaluate(1. - strength), *opacity),
+		};
+		let alpha = clean.a() as f64;
+
+		// The sums over some grain of each sample's alpha, and of its gamma-encoded straight color weighted by that
+		let sums = |grains: &[f64]| {
+			let (mut alphas, mut colors) = (0., [0.; 3]);
+			for &grain in grains {
+				let sample_alpha = (alpha + noise * grain).clamp(0., limit);
+				let color = match self {
+					Self::Gradient { evaluator, .. } if jitter != 0. => evaluator.evaluate((1. - strength - jitter * grain).clamp(0., 1.)),
+					_ => clean,
+				};
+				let [red, green, blue, _] = color.to_gamma_srgb_channels();
+				for (sum, channel) in colors.iter_mut().zip([red, green, blue]) {
+					*sum += channel as f64 * sample_alpha;
+				}
+				alphas += sample_alpha;
+			}
+			(alphas, colors)
+		};
+		let (alphas, colors) = sums(samples);
+		let count = samples.len().max(1) as f64;
+
+		let expected = expected_grained_alpha(alpha, noise, limit);
+		let pixel_alpha = (expected + (alphas / count - expected) * deviation_scale).clamp(0., limit);
+
+		// The samples' color, and for a pixel spanning more grain than it samples, a jittered color expected over evenly spread grain, each weighted by its share of the pixel's alpha
+		let (mut weight, mut weighted) = (alphas / count * deviation_scale, colors.map(|channel| channel / count * deviation_scale));
+		if jitter != 0. && deviation_scale < 1. {
+			let evenly: [f64; JITTER_EXPECTATION_SAMPLES] = std::array::from_fn(|index| 2. * (index as f64 + 0.5) / JITTER_EXPECTATION_SAMPLES as f64 - 1.);
+			let (expected_alphas, expected_colors) = sums(&evenly);
+			if expected_alphas > 0. {
+				let expected_weight = expected * (1. - deviation_scale);
+				weight += expected_weight;
+				for (sum, channel) in weighted.iter_mut().zip(expected_colors) {
+					*sum += channel / expected_alphas * expected_weight;
+				}
 			}
 		}
+
+		let [red, green, blue] = match weight > 0. {
+			true => weighted.map(|channel| (channel / weight) as f32),
+			false => {
+				let [red, green, blue, _] = clean.to_gamma_srgb_channels();
+				[red, green, blue]
+			}
+		};
+		Color::from_gamma_srgb_channels(red, green, blue, pixel_alpha as f32 * opacity)
 	}
 }
 
@@ -705,7 +802,8 @@ impl<'a> OutlineFill<'a> {
 	pub fn is_invisible(&self) -> bool {
 		match self {
 			Self::Solid(color) => color.a() <= 0.,
-			Self::ContourGradient(gradient) => gradient.is_invisible(),
+			// An outline has no grain
+			Self::ContourGradient(gradient) => gradient.is_invisible(0.),
 			Self::Drawn(_) => false,
 		}
 	}
@@ -846,6 +944,12 @@ pub enum EffectOperation {
 		/// The percentage of the glow's strength it reaches full opacity at.
 		range: f64,
 		contour: TransferCurve,
+		/// The percentage of full opacity a random grain fixed to the content adds to or takes from the glow's opacity.
+		noise: f64,
+		/// The percentage of a gradient's length the same grain moves each pixel's color along it, leaving its opacity as it is.
+		jitter: f64,
+		/// The random variation of the grain. The same seed always gives the same grain.
+		seed: i64,
 	},
 	InnerGlow {
 		/// A solid color with the glow's opacity, or a gradient running from the content's edge inward (or from its center outward).
@@ -859,6 +963,12 @@ pub enum EffectOperation {
 		size: f64,
 		range: f64,
 		contour: TransferCurve,
+		/// The percentage of full opacity a random grain fixed to the content adds to or takes from the glow's opacity.
+		noise: f64,
+		/// The percentage of a gradient's length the same grain moves each pixel's color along it, leaving its opacity as it is.
+		jitter: f64,
+		/// The random variation of the grain. The same seed always gives the same grain.
+		seed: i64,
 	},
 	Satin {
 		color: Color,
@@ -1038,6 +1148,19 @@ pub enum EffectOperation {
 		inverse: bool,
 		transform: DAffine2,
 	},
+	/// Carries the content within the square from -0.5 to 0.5 that its `transform` places in the effect space through the warp's patch, clearing all else.
+	Warp {
+		style: WarpStyle,
+		/// Percent, from -100 to 100.
+		bend: f64,
+		/// Percent, from -100 to 100.
+		horizontal_distortion: f64,
+		/// Percent, from -100 to 100.
+		vertical_distortion: f64,
+		/// Whether the style bends the square's left and right edges instead of the top and bottom.
+		vertical: bool,
+		transform: DAffine2,
+	},
 	/// Moves the content by crossing ripples measured from the frame's corner.
 	Ripple {
 		/// Percent, of how far the size moves the content at most.
@@ -1080,6 +1203,30 @@ pub enum EffectOperation {
 		/// How far the maps moving the content right and down move it where their amounts are 1.
 		offset: DVec2,
 		edge_mode: GradientSpread,
+	},
+	/// Square cells along the frame's sides, cut by them, each filled with the average of the content within it.
+	/// For PSD interop, its Mosaic has the `offset` at the frame's corner.
+	Pixelate {
+		/// How wide each cell is.
+		cell_size: f64,
+		/// Where a corner of the grid of cells lies, from the content's origin.
+		offset: DVec2,
+	},
+	/// Each channel prints as dots on a white ground, larger where the channel is darker.
+	/// For PSD interop, its screens turn about the frame's center with their first dots half its diagonal from there (see [`crate::resampling::halftone_placement_from_psd`]).
+	ColorHalftone {
+		/// The radius of the largest dots, which fill cells this times √2 across.
+		radius: f64,
+		/// The degrees clockwise that the red channel's screen turns.
+		red_angle: f64,
+		/// The degrees clockwise that the green channel's screen turns.
+		green_angle: f64,
+		/// The degrees clockwise that the blue channel's screen turns.
+		blue_angle: f64,
+		/// The point each channel's screen turns about, from the content's origin.
+		offset: DVec2,
+		/// Percent of the spacing between dots that each screen's dots lie past the `offset` along both of its axes.
+		phase: f64,
 	},
 	Adjustment(Adjustment),
 }
@@ -1132,9 +1279,12 @@ impl EffectOperation {
 			Self::Pinch { .. } => EffectKind::Pinch,
 			Self::Spherize { .. } => EffectKind::Spherize,
 			Self::PolarCoordinates { .. } => EffectKind::PolarCoordinates,
+			Self::Warp { .. } => EffectKind::Warp,
 			Self::Ripple { .. } => EffectKind::Ripple,
 			Self::Wave { .. } => EffectKind::Wave,
 			Self::Displace { .. } => EffectKind::Displace,
+			Self::Pixelate { .. } => EffectKind::Pixelate,
+			Self::ColorHalftone { .. } => EffectKind::ColorHalftone,
 			Self::Adjustment(adjustment) => adjustment.kind(),
 		}
 	}
@@ -1167,7 +1317,7 @@ impl EffectOperation {
 		match self {
 			Self::Blur { radius, .. } => *radius <= 0.,
 			Self::DropShadow { color, .. } | Self::InnerShadow { color, .. } | Self::Satin { color, .. } => color.a() <= 0.,
-			Self::OuterGlow { color, .. } | Self::InnerGlow { color, .. } => GlowFill::of(color).is_none_or(|fill| fill.is_invisible()),
+			Self::OuterGlow { color, noise, .. } | Self::InnerGlow { color, noise, .. } => GlowFill::of(color).is_none_or(|fill| fill.is_invisible(*noise)),
 			Self::Outline { paint, weight, contour_gradient, .. } => *weight <= 0. || OutlineFill::of(paint, *contour_gradient).is_none_or(|fill| fill.is_invisible()),
 			// A gloss contour shades even flat ground, so a bevel without slopes still draws it
 			Self::BevelAndEmboss {
@@ -1183,8 +1333,8 @@ impl EffectOperation {
 			Self::RadialBlur { amount, transform, .. } => *amount <= 0. || collapses(transform),
 			Self::Twirl { angle, transform } => *angle == 0. || collapses(transform),
 			Self::Pinch { amount, transform } | Self::Spherize { amount, transform, .. } => *amount == 0. || collapses(transform),
-			// It clears what lies outside its square, which is everything where the square collapses
-			Self::PolarCoordinates { .. } => false,
+			// They clear what lies outside their square, which is everything where the square collapses
+			Self::PolarCoordinates { .. } | Self::Warp { .. } => false,
 			Self::Ripple { amount, size, .. } => *amount == 0. || *size == 0.,
 			Self::Wave {
 				total_generators,
@@ -1205,7 +1355,10 @@ impl EffectOperation {
 				DisplaceMode::Angle => *distance == 0.,
 				DisplaceMode::XAndY => *offset == DVec2::ZERO,
 			},
+			Self::Pixelate { cell_size, .. } => *cell_size <= 0.,
+			Self::ColorHalftone { radius, .. } => *radius <= 0.,
 			Self::Adjustment(Adjustment::ColorOverlay { color, opacity, .. }) => color.a() <= 0. || *opacity <= 0.,
+			Self::Adjustment(Adjustment::MakeOpaque { strength }) => *strength <= 0.,
 			Self::Mask { density, .. } => *density <= 0.,
 			Self::Feather { distance } => *distance <= 0.,
 			Self::ConvolutionKernel { .. } => self.convolution().is_none(),
@@ -1225,8 +1378,10 @@ impl EffectOperation {
 	/// Whether this operation reads the pixels around each one of the image the effects before it leave, like a blur or a warp, rather than casting from the content's shape or changing each pixel alone.
 	pub fn reads_pixels_around(&self) -> bool {
 		match self {
-			Self::Blur { .. } | Self::MotionBlur { .. } | Self::RadialBlur { .. } => true,
-			Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } | Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => true,
+			Self::Blur { .. } | Self::MotionBlur { .. } | Self::RadialBlur { .. } | Self::Pixelate { .. } | Self::ColorHalftone { .. } => true,
+			Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } | Self::Warp { .. } | Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => {
+				true
+			}
 			Self::ConvolutionKernel { .. } | Self::Emboss { .. } | Self::FindEdges | Self::MinimumMaximum { .. } | Self::Sharpen { .. } | Self::HighPass { .. } => true,
 			// Cast from the content's shape, reading a mask's own image or a feather's map, or changing each pixel alone
 			Self::DropShadow { .. }
@@ -1298,19 +1453,23 @@ impl EffectOperation {
 			// The line reaches half its length each way, past which its box leans half a pixel and its shears interpolate two pixels
 			Self::MotionBlur { distance, .. } => distance.abs() / 2. + 3.,
 			// They reach as far as `Effects::reach_around` measures from where the content lies
-			Self::RadialBlur { .. } | Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } => 0.,
+			Self::RadialBlur { .. } | Self::Twirl { .. } | Self::Pinch { .. } | Self::Spherize { .. } | Self::PolarCoordinates { .. } | Self::Warp { .. } => 0.,
 			// Interpolating reads a pixel past the farthest a displacement moves the content, unless it keeps the result within the frame
 			Self::Ripple { edge_mode, .. } | Self::Wave { edge_mode, .. } | Self::Displace { edge_mode, .. } if confines_to_frame(*edge_mode) => 0.,
 			Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => self.displacement_reach() + 1.,
+			// Within the frame they paint the content's own cells or dots, reading a cell's or a dot's area around each point there, which `Effects::source_region` finds
+			Self::Pixelate { .. } | Self::ColorHalftone { .. } => 0.,
 			Self::PaintOverlay { .. } | Self::AddNoise { .. } | Self::Dissolve { .. } | Self::Adjustment(_) => 0.,
 		}
 	}
 
-	/// How far past the content this operation paints as [`Self::painted_reach`] measures it, in document pixels, given how far the effects before it have `painted` past the content's frame.
-	/// What they painted there is carried along by a displacement kept within the frame, which moves it outside the frame.
+	/// How far past the content this operation paints as [`Self::painted_reach`] measures it, in the effect space, given how far the effects before it have `painted` past the content's frame.
+	/// What they painted there is carried along by a displacement kept within the frame, which moves it outside the frame, and spread across Pixelate's cells holding it.
 	pub fn reach_past(&self, painted: f64) -> f64 {
 		match self {
 			Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } if painted > 0. => self.displacement_reach() + 1.,
+			// The cell holding it spreads it a cell along each of the frame's sides, which add up to at most two cells however a skew angles them
+			Self::Pixelate { cell_size, .. } if painted > 0. => 2. * cell_size.max(0.),
 			_ => self.painted_reach(),
 		}
 	}
@@ -1364,8 +1523,12 @@ impl EffectOperation {
 			} => {
 				[angle, distance, spread, size].into_iter().for_each(finite);
 			}
-			Self::OuterGlow { spread, size, range, .. } => [spread, size, range].into_iter().for_each(finite),
-			Self::InnerGlow { choke, size, range, .. } => [choke, size, range].into_iter().for_each(finite),
+			Self::OuterGlow {
+				spread, size, range, noise, jitter, ..
+			} => [spread, size, range, noise, jitter].into_iter().for_each(finite),
+			Self::InnerGlow {
+				choke, size, range, noise, jitter, ..
+			} => [choke, size, range, noise, jitter].into_iter().for_each(finite),
 			Self::Satin { angle, distance, size, .. } => [angle, distance, size].into_iter().for_each(finite),
 			Self::Outline { weight, .. } => finite(weight),
 			Self::BevelAndEmboss {
@@ -1399,6 +1562,16 @@ impl EffectOperation {
 				finite_transform(transform);
 			}
 			Self::PolarCoordinates { transform, .. } => finite_transform(transform),
+			Self::Warp {
+				bend,
+				horizontal_distortion,
+				vertical_distortion,
+				transform,
+				..
+			} => {
+				[bend, horizontal_distortion, vertical_distortion].into_iter().for_each(finite);
+				finite_transform(transform);
+			}
 			Self::Ripple { amount, size, .. } => [amount, size].into_iter().for_each(finite),
 			Self::Wave {
 				wavelength_min,
@@ -1412,6 +1585,15 @@ impl EffectOperation {
 				.into_iter()
 				.for_each(finite),
 			Self::Displace { angle, distance, offset, .. } => [angle, distance, &mut offset.x, &mut offset.y].into_iter().for_each(finite),
+			Self::Pixelate { cell_size, offset } => [cell_size, &mut offset.x, &mut offset.y].into_iter().for_each(finite),
+			Self::ColorHalftone {
+				radius,
+				red_angle,
+				green_angle,
+				blue_angle,
+				offset,
+				phase,
+			} => [radius, red_angle, green_angle, blue_angle, &mut offset.x, &mut offset.y, phase].into_iter().for_each(finite),
 			Self::PaintOverlay { .. } | Self::ConvolutionKernel { .. } | Self::FindEdges | Self::Adjustment(_) => {}
 		}
 		self
@@ -1453,6 +1635,9 @@ impl EffectOperation {
 				size: 0.,
 				range: 0.,
 				contour: TransferCurve::default(),
+				noise: 0.,
+				jitter: 0.,
+				seed: 0,
 			},
 			EffectKind::InnerGlow => Self::InnerGlow {
 				color: Graphic::default(),
@@ -1463,6 +1648,9 @@ impl EffectOperation {
 				size: 0.,
 				range: 0.,
 				contour: TransferCurve::default(),
+				noise: 0.,
+				jitter: 0.,
+				seed: 0,
 			},
 			EffectKind::Satin => Self::Satin {
 				color: Color::TRANSPARENT,
@@ -1569,6 +1757,14 @@ impl EffectOperation {
 				inverse: false,
 				transform: DAffine2::IDENTITY,
 			},
+			EffectKind::Warp => Self::Warp {
+				style: WarpStyle::default(),
+				bend: 0.,
+				horizontal_distortion: 0.,
+				vertical_distortion: 0.,
+				vertical: false,
+				transform: DAffine2::IDENTITY,
+			},
 			EffectKind::Ripple => Self::Ripple {
 				amount: 0.,
 				size: 16.,
@@ -1596,9 +1792,18 @@ impl EffectOperation {
 				offset: DVec2::ZERO,
 				edge_mode: GradientSpread::Clear,
 			},
+			EffectKind::Pixelate => Self::Pixelate { cell_size: 0., offset: DVec2::ZERO },
+			EffectKind::ColorHalftone => Self::ColorHalftone {
+				radius: 0.,
+				red_angle: 0.,
+				green_angle: 0.,
+				blue_angle: 0.,
+				offset: DVec2::ZERO,
+				phase: 0.,
+			},
 			EffectKind::Desaturate => Self::Adjustment(Adjustment::Desaturate { method: Default::default() }),
 			EffectKind::GammaCorrection => Self::Adjustment(Adjustment::GammaCorrection { gamma: 0., inverse: false }),
-			EffectKind::MakeOpaque => Self::Adjustment(Adjustment::MakeOpaque),
+			EffectKind::MakeOpaque => Self::Adjustment(Adjustment::MakeOpaque { strength: 0. }),
 			EffectKind::BrightnessContrast => Self::Adjustment(Adjustment::BrightnessContrast {
 				brightness: 0.,
 				contrast: 0.,
@@ -1692,6 +1897,9 @@ impl EffectOperation {
 				size,
 				range,
 				contour,
+				noise,
+				jitter,
+				seed,
 			} => {
 				visitor.parameter("color", color, Graphic::from(glow_color));
 				visitor.parameter("blend_mode", blend_mode, BlendMode::Screen);
@@ -1700,6 +1908,9 @@ impl EffectOperation {
 				visitor.parameter("size", size, 5.);
 				visitor.parameter("range", range, 50.);
 				visitor.parameter("contour", contour, TransferCurve::default());
+				visitor.parameter("noise", noise, 0.);
+				visitor.parameter("jitter", jitter, 0.);
+				visitor.parameter("seed", seed, 0);
 			}
 			Self::InnerGlow {
 				color,
@@ -1710,6 +1921,9 @@ impl EffectOperation {
 				size,
 				range,
 				contour,
+				noise,
+				jitter,
+				seed,
 			} => {
 				visitor.parameter("color", color, Graphic::from(glow_color));
 				visitor.parameter("blend_mode", blend_mode, BlendMode::Screen);
@@ -1719,6 +1933,9 @@ impl EffectOperation {
 				visitor.parameter("size", size, 5.);
 				visitor.parameter("range", range, 50.);
 				visitor.parameter("contour", contour, TransferCurve::default());
+				visitor.parameter("noise", noise, 0.);
+				visitor.parameter("jitter", jitter, 0.);
+				visitor.parameter("seed", seed, 0);
 			}
 			Self::Satin {
 				color,
@@ -1883,6 +2100,22 @@ impl EffectOperation {
 				visitor.parameter("inverse", inverse, false);
 				visitor.parameter("transform", transform, DAffine2::IDENTITY);
 			}
+			Self::Warp {
+				style,
+				bend,
+				horizontal_distortion,
+				vertical_distortion,
+				vertical,
+				transform,
+			} => {
+				visitor.parameter("style", style, WarpStyle::default());
+				visitor.parameter("vertical", vertical, false);
+				// For PSD interop, the bend its warp dialog starts at
+				visitor.parameter("bend", bend, 50.);
+				visitor.parameter("horizontal_distortion", horizontal_distortion, 0.);
+				visitor.parameter("vertical_distortion", vertical_distortion, 0.);
+				visitor.parameter("transform", transform, DAffine2::IDENTITY);
+			}
 			Self::Ripple { amount, size, edge_mode } => {
 				visitor.parameter("amount", amount, 100.);
 				visitor.parameter("size", size, 16.);
@@ -1930,6 +2163,26 @@ impl EffectOperation {
 				visitor.parameter("offset", offset, DVec2::splat(10.));
 				visitor.parameter("edge_mode", edge_mode, GradientSpread::Clear);
 			}
+			Self::Pixelate { cell_size, offset } => {
+				visitor.parameter("cell_size", cell_size, 10.);
+				visitor.parameter("offset", offset, DVec2::ZERO);
+			}
+			// For PSD interop, the angles of its first three screens
+			Self::ColorHalftone {
+				radius,
+				red_angle,
+				green_angle,
+				blue_angle,
+				offset,
+				phase,
+			} => {
+				visitor.parameter("radius", radius, 8.);
+				visitor.parameter("red_angle", red_angle, 108.);
+				visitor.parameter("green_angle", green_angle, 162.);
+				visitor.parameter("blue_angle", blue_angle, 90.);
+				visitor.parameter("offset", offset, DVec2::ZERO);
+				visitor.parameter("phase", phase, 0.);
+			}
 			Self::Adjustment(adjustment) => adjustment.visit_parameters(visitor),
 		}
 	}
@@ -1967,6 +2220,9 @@ mod tests {
 				size: 8.,
 				range: 75.,
 				contour: TransferCurve::default(),
+				noise: 25.,
+				jitter: 0.,
+				seed: 7,
 			},
 			EffectOperation::InnerGlow {
 				color: Graphic::from(Color::GREEN),
@@ -1977,6 +2233,9 @@ mod tests {
 				size: 3.,
 				range: 50.,
 				contour: TransferCurve::default(),
+				noise: 0.,
+				jitter: 60.,
+				seed: 0,
 			},
 			EffectOperation::Satin {
 				color: Color::BLACK,
@@ -2120,6 +2379,14 @@ mod tests {
 				inverse: true,
 				transform: DAffine2::from_cols_array(&[30., 0., 10., 20., 15., 10.]),
 			},
+			EffectOperation::Warp {
+				style: WarpStyle::Fish,
+				bend: -35.,
+				horizontal_distortion: 20.,
+				vertical_distortion: -10.,
+				vertical: true,
+				transform: DAffine2::from_scale_angle_translation(DVec2::new(120., 60.), -0.2, DVec2::new(8., -4.)),
+			},
 			EffectOperation::Ripple {
 				amount: -250.,
 				size: 32.,
@@ -2156,6 +2423,18 @@ mod tests {
 				y_displacement: Graphic::from(Color::GREEN),
 				offset: DVec2::new(25., -5.),
 				edge_mode: GradientSpread::Pad,
+			},
+			EffectOperation::Pixelate {
+				cell_size: 7.5,
+				offset: DVec2::new(3., -2.5),
+			},
+			EffectOperation::ColorHalftone {
+				radius: 12.,
+				red_angle: 0.,
+				green_angle: 45.,
+				blue_angle: 90.,
+				offset: DVec2::new(-4., 6.),
+				phase: 25.,
 			},
 		];
 
@@ -2255,6 +2534,140 @@ mod tests {
 			panic!("the row changed kind")
 		};
 		assert_eq!((distance, spread, size), (0., 3., 0.));
+	}
+
+	#[test]
+	fn a_glows_noise_and_jitter_that_arent_finite_decode_as_zero() {
+		let row = Effect::new(&EffectOperation::InnerGlow {
+			color: Graphic::from(Color::BLACK),
+			blend_mode: BlendMode::Screen,
+			technique: GlowTechnique::Softer,
+			source: GlowSource::Edge,
+			choke: 0.,
+			size: 5.,
+			range: 50.,
+			contour: TransferCurve::default(),
+			noise: f64::NAN,
+			jitter: f64::INFINITY,
+			seed: 3,
+		});
+
+		let EffectOperation::InnerGlow { noise, jitter, seed, .. } = row.operation() else {
+			panic!("the row changed kind")
+		};
+		assert_eq!((noise, jitter, seed), (0., 0., 3));
+	}
+
+	#[test]
+	fn a_fading_glow_paints_nothing_where_its_raw_strength_isnt_a_number() {
+		let gradient = Graphic::from(Gradient::new([0., 1.].map(|position| GradientStop {
+			position,
+			midpoint: 0.5,
+			color: Color::from_rgbaf32_unchecked(1., position as f32, 0., 1.),
+		})));
+		let gradient = GlowFill::of(&gradient).expect("a gradient fills a glow");
+
+		for paint in [GlowFill::Solid(Color::BLACK), gradient] {
+			assert_eq!(paint.color_at(0.5, f64::NAN, true).a(), 0.);
+			assert_eq!(paint.grained_color_at(0.5, f64::NAN, true, [0.5, 0.5], &[0.25, -0.5], 1.).a(), 0.);
+		}
+	}
+
+	#[test]
+	fn the_expected_grained_alpha_is_its_mean_over_the_grain() {
+		// The held alpha averaged over grain spread evenly from -1 to 1
+		let mean = |alpha: f64, noise: f64, limit: f64| {
+			let count = 100_000;
+			let held = |index: usize| (alpha + noise * (2. * (index as f64 + 0.5) / count as f64 - 1.)).clamp(0., limit);
+			(0..count).map(held).sum::<f64>() / count as f64
+		};
+
+		// Held at neither end, at none, at full, at both, under limits below the alpha and of none, and without noise
+		let cases = [(0.5, 0.2, 1.), (0.1, 0.5, 1.), (1., 0.5, 1.), (0.5, 1., 1.), (0.8, 0.3, 0.4), (0.3, 0.6, 0.), (0.4, 0., 0.25)];
+		for (alpha, noise, limit) in cases {
+			let expected = expected_grained_alpha(alpha, noise, limit);
+			assert!((expected - mean(alpha, noise, limit)).abs() < 1e-6, "alpha {alpha}, noise {noise}, limit {limit}: {expected}");
+		}
+
+		// On a plateau, half the grain leaves it opaque and the rest fades it evenly by up to the noise
+		assert_eq!(expected_grained_alpha(1., 0.5, 1.), 0.875);
+	}
+
+	#[test]
+	fn the_expected_grained_alpha_keeps_its_alpha_under_noise_too_slight_to_move_it() {
+		// Held at full, at neither end, at the limit, and at none
+		for (alpha, limit) in [(1., 1.), (0.5, 1.), (0.3, 0.3), (0., 1.)] {
+			let expected = expected_grained_alpha(alpha, 1e-20, limit);
+			assert!((expected - alpha).abs() < 1e-12, "alpha {alpha}, limit {limit}: {expected}");
+		}
+	}
+
+	#[test]
+	fn noise_raises_a_glow_of_a_transparent_gradient_but_not_one_of_no_opacity() {
+		let transparent = |opacity: f64| {
+			let stops = [0., 1.].map(|position| GradientStop {
+				position,
+				midpoint: 0.5,
+				color: Color::RED.with_alpha(0.),
+			});
+			Graphic::from(Item::new_from_element(Gradient::new(stops)).with_attribute(ATTR_OPACITY, opacity))
+		};
+		let glows = |color: Graphic, noise: f64| {
+			let outer = EffectOperation::OuterGlow {
+				color: color.clone(),
+				blend_mode: BlendMode::Screen,
+				technique: GlowTechnique::Softer,
+				spread: 0.,
+				size: 5.,
+				range: 50.,
+				contour: TransferCurve::default(),
+				noise,
+				jitter: 0.,
+				seed: 0,
+			};
+			let inner = EffectOperation::InnerGlow {
+				color,
+				blend_mode: BlendMode::Screen,
+				technique: GlowTechnique::Softer,
+				source: GlowSource::Edge,
+				choke: 0.,
+				size: 5.,
+				range: 50.,
+				contour: TransferCurve::default(),
+				noise,
+				jitter: 0.,
+				seed: 0,
+			};
+			[outer, inner]
+		};
+
+		for glow in glows(transparent(1.), 0.) {
+			assert!(glow.changes_nothing(), "{glow:?} without noise");
+		}
+		for glow in glows(transparent(1.), 100.) {
+			assert!(!glow.changes_nothing(), "{glow:?} with noise");
+		}
+		// The paint's opacity, and a solid color's alpha, fade the glow after the noise
+		for glow in glows(transparent(0.), 100.).into_iter().chain(glows(Graphic::from(Color::TRANSPARENT), 100.)) {
+			assert!(glow.changes_nothing(), "{glow:?} of no opacity");
+		}
+	}
+
+	#[test]
+	fn a_jittered_gradient_glow_spanning_far_more_grain_than_it_samples_takes_its_expected_color() {
+		use core_types::list::ATTR_GRADIENT_SPACE;
+		use vector_types::gradient::GradientSpace;
+
+		// A gradient from black to white in gamma, so a color's gray is its place along it
+		let stops = [(0., Color::BLACK), (1., Color::WHITE)].map(|(position, color)| GradientStop { position, midpoint: 0.5, color });
+		let paint = Graphic::from(Item::new_from_element(Gradient::new(stops)).with_attribute(ATTR_GRADIENT_SPACE, GradientSpace::RgbGamma));
+		let paint = GlowFill::of(&paint).expect("a gradient fills a glow");
+
+		// Full strength jittered fully has a mean gray of a quarter, from which samples all moved to the end deviate the most
+		let gray = |deviation_scale: f64| paint.grained_color_at(1., 1., false, [0., 1.], &[-1.; 16], deviation_scale).to_gamma_srgb_channels()[0];
+		assert!((gray(1.) - 1.).abs() < 1e-3, "{}", gray(1.));
+		assert!((gray(0.) - 0.25).abs() < 1e-3, "{}", gray(0.));
+		assert!((gray(0.25) - (0.25 + 0.75 * 0.25)).abs() < 1e-3, "{}", gray(0.25));
 	}
 
 	#[test]
@@ -2616,7 +3029,14 @@ mod tests {
 				cylindrical: false,
 				transform,
 			},
-			EffectOperation::PolarCoordinates { inverse: false, transform },
+			EffectOperation::Warp {
+				style: WarpStyle::Arc,
+				bend: 50.,
+				horizontal_distortion: 0.,
+				vertical_distortion: 0.,
+				vertical: false,
+				transform,
+			},
 		];
 		for operation in operations {
 			let mut effects = Effects::from_operations([operation.clone()]);
@@ -2630,7 +3050,8 @@ mod tests {
 						| EffectOperation::Twirl { transform, .. }
 						| EffectOperation::Pinch { transform, .. }
 						| EffectOperation::Spherize { transform, .. }
-						| EffectOperation::PolarCoordinates { transform, .. },
+						| EffectOperation::PolarCoordinates { transform, .. }
+						| EffectOperation::Warp { transform, .. },
 					) => transform,
 					_ => panic!("the row should stay the same effect"),
 				};

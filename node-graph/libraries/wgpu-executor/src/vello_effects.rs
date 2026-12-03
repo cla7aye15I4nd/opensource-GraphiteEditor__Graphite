@@ -9,7 +9,7 @@ use glam::{DAffine2, DVec2, UVec2};
 use graphic_types::effect_layers::{EffectLayers, EffectPiece, LayerPart, PiecePlace, is_pixel_filter};
 use graphic_types::effects::{EffectCapture, GRADIENT_GLOW_FADE, GRADIENT_TABLE_SIZE, GlowFill, OutlineFill, bevel_light, contour_gradient_span, grow_and_tent, outline_extents, shadow_offset};
 use graphic_types::masks::{mask_feather_sigma, masked_radius_blur_levels};
-use graphic_types::resampling::{DisplacementField, EffectFrame, FrameWarp, RadialBlur, warp_frame};
+use graphic_types::resampling::{DisplacementField, EffectFrame, FrameWarp, HalftoneScreen, RadialBlur, WarpTessellation, warp_frame, warp_of};
 use graphic_types::{Adjustment, BevelDirection, BevelStyle, BevelTechnique, EffectOperation, Effects, GlowSource, GlowTechnique};
 use raster_kernels::effect_kernels::{BlurKernel, MAX_DIRECT_BOX_RADIUS, NEGLIGIBLE_LENGTH, chamfer_passes};
 use raster_kernels::resample_kernels::MotionBlurShear;
@@ -21,8 +21,11 @@ mod filters;
 mod masks;
 mod resample;
 mod styles;
+mod warp;
 
 use resample::Displacement;
+#[cfg(test)]
+pub(crate) use resample::TABLE_DIMENSION_LIMIT;
 
 /// The format of the images the passes produce, with the precision to keep soft gradients smooth.
 pub(crate) const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -86,14 +89,22 @@ fn kernel_taps(kernel: BlurKernel, levels: u32) -> Vec<[f32; 4]> {
 	taps
 }
 
-/// A pipeline running the `entry_point` of `shader` over one triangle covering a target of `format`.
-pub(crate) fn full_target_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, entry_point: &'static str, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+/// A pipeline running the `vertex_entry_point` and then the fragment `entry_point` of `shader` into a target of `format`, blending by `blend` (or writing without it).
+pub(crate) fn pass_pipeline(
+	device: &wgpu::Device,
+	layout: &wgpu::PipelineLayout,
+	shader: &wgpu::ShaderModule,
+	vertex_entry_point: &'static str,
+	entry_point: &'static str,
+	format: wgpu::TextureFormat,
+	blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
 	device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 		label: Some(entry_point),
 		layout: Some(layout),
 		vertex: wgpu::VertexState {
 			module: shader,
-			entry_point: Some("vertex"),
+			entry_point: Some(vertex_entry_point),
 			compilation_options: Default::default(),
 			buffers: &[],
 		},
@@ -103,7 +114,7 @@ pub(crate) fn full_target_pipeline(device: &wgpu::Device, layout: &wgpu::Pipelin
 			compilation_options: Default::default(),
 			targets: &[Some(wgpu::ColorTargetState {
 				format,
-				blend: None,
+				blend,
 				write_mask: wgpu::ColorWrites::ALL,
 			})],
 		}),
@@ -148,6 +159,7 @@ impl EffectPasses {
 					include_str!("vello_hash.wgsl"),
 					include_str!("vello_effects/filters.wgsl"),
 					include_str!("vello_resample.wgsl"),
+					include_str!("vello_warp.wgsl"),
 					include_str!("vello_styles.wgsl"),
 					include_str!("vello_masks.wgsl")
 				)
@@ -178,9 +190,10 @@ impl EffectPasses {
 					ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
 					count: None,
 				},
+				// The Warp's vertices read the parameters too
 				wgpu::BindGroupLayoutEntry {
 					binding: 4,
-					visibility: wgpu::ShaderStages::FRAGMENT,
+					visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
 					ty: wgpu::BindingType::Buffer {
 						ty: wgpu::BufferBindingType::Uniform,
 						has_dynamic_offset: false,
@@ -218,11 +231,17 @@ impl EffectPasses {
 	}
 
 	fn pipeline(&self, device: &wgpu::Device, entry_point: &'static str, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+		self.pipeline_with(device, "vertex", entry_point, format, None)
+	}
+
+	/// The pipeline running the fragment shader's `entry_point` into `format` after the `vertex_entry_point`, blending by `blend` (or writing without it).
+	/// It's cached by the fragment shader's entry point, so each takes one vertex shader and blend.
+	fn pipeline_with(&self, device: &wgpu::Device, vertex_entry_point: &'static str, entry_point: &'static str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
 		let mut pipelines = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner);
 
 		pipelines
 			.entry((entry_point, format))
-			.or_insert_with(|| full_target_pipeline(device, &self.pipeline_layout, &self.shader, entry_point, format))
+			.or_insert_with(|| pass_pipeline(device, &self.pipeline_layout, &self.shader, vertex_entry_point, entry_point, format, blend))
 			.clone()
 	}
 
@@ -409,9 +428,13 @@ impl EffectPasses {
 					size,
 					range,
 					ref contour,
+					noise,
+					jitter,
+					seed,
 					..
 				} => {
 					let Some(paint) = GlowFill::of(color) else { continue };
+					let grain = styles::GlowGrain::new(&paint, noise, jitter, seed, effect_to_pixels);
 					let full_content = full.as_ref().unwrap_or(content);
 					let silhouette = recorder.silhouette(full_content, DVec2::ZERO, false);
 					let raw = recorder.cast_strength(silhouette, size, spread, technique, length_scale);
@@ -420,8 +443,12 @@ impl EffectPasses {
 
 					// A solid color tints the coverage as it stacks, but a gradient paints each pixel its own color, which a map captures whole
 					let (coverage, color) = match paint {
-						GlowFill::Solid(color) => (recorder.scale(strength, 1.), Some(color)),
-						GlowFill::Gradient { .. } => match recorder.gradient_glow_tint(&paint, strength, &raw, true) {
+						// For PSD interop, a noisy solid glow fades out like a gradient one
+						GlowFill::Solid(color) => match &grain {
+							Some(grain) => (recorder.grained_glow_strength(strength, &raw, true, grain), Some(color)),
+							None => (recorder.scale(strength, 1.), Some(color)),
+						},
+						GlowFill::Gradient { .. } => match recorder.gradient_glow_tint(&paint, strength, &raw, true, grain.as_ref()) {
 							Some(tinted) => (tinted, None),
 							None => continue,
 						},
@@ -456,27 +483,46 @@ impl EffectPasses {
 					size,
 					range,
 					ref contour,
+					noise,
+					jitter,
+					seed,
 				} => {
 					let Some(paint) = GlowFill::of(color) else { continue };
+					let mut grain = styles::GlowGrain::new(&paint, noise, jitter, seed, effect_to_pixels);
+					let outside = recorder.silhouette(full.as_ref().unwrap_or(content), DVec2::ZERO, true);
+
+					// For PSD interop, an edge glow's grain reaches a pixel past its size into the content, measured half a pixel farther so rounding can't decide it
+					let distances = match (&mut grain, source) {
+						(Some(grain), GlowSource::Edge) => {
+							let reach = (size + 1.) * length_scale + 0.5;
+							grain.reach = Some(reach);
+							Some(recorder.distances(&outside, reach + 1., Seeds::Covered))
+						}
+						_ => None,
+					};
 
 					// A glow from the center is strongest where the glow from the edges is weakest
-					let outside = recorder.silhouette(full.as_ref().unwrap_or(content), DVec2::ZERO, true);
 					let mut strength = recorder.cast(outside, size, choke, technique, range, contour, length_scale);
 					if source == GlowSource::Center {
 						let inverted = recorder.run("invert_coverage", COVERAGE_FORMAT, recorder.size, &strength, None, None, Parameters::default());
 						recorder.replace(&mut strength, inverted);
 					}
 
-					// A gradient paints each pixel its own color, which a map captures whole, and doesn't fade since the content bounds it
+					// A gradient paints each pixel its own color, which a map captures whole, and an inner glow doesn't fade, since the content bounds it
 					let destination = layered.then_some((&mut pieces, piece(0)));
 					match paint {
 						GlowFill::Solid(color) => {
+							if let Some(grain) = &grain {
+								let grained = recorder.grained_glow_strength(&strength, distances.as_ref().unwrap_or(&strength), false, grain);
+								recorder.replace(&mut strength, grained);
+							}
+							distances.into_iter().for_each(|texture| recorder.textures.release(texture));
 							capture_plane(&mut recorder, 0, &strength, false);
 							recorder.place_within(destination, content, &mut full, &mut filled, strength, Some(color), blend_mode);
 						}
 						GlowFill::Gradient { .. } => {
-							let tinted = recorder.gradient_glow_tint(&paint, &strength, &strength, false);
-							recorder.textures.release(strength);
+							let tinted = recorder.gradient_glow_tint(&paint, &strength, distances.as_ref().unwrap_or(&strength), false, grain.as_ref());
+							[Some(strength), distances].into_iter().flatten().for_each(|texture| recorder.textures.release(texture));
 							let Some(tinted) = tinted else { continue };
 							capture_plane(&mut recorder, 0, &tinted, true);
 							recorder.place_within(destination, content, &mut full, &mut filled, tinted, None, blend_mode);
@@ -763,6 +809,27 @@ impl EffectPasses {
 					full = Some(warped(&mut recorder, unwarped));
 					filled = filled.map(|filled| warped(&mut recorder, filled));
 				}
+				EffectOperation::Warp { .. } => {
+					// The square the warp's transform places in the effect space, measured from its origin (the content's)
+					let Some((warp, transform)) = warp_of(operation) else { continue };
+					let square = warp_frame(transform, effect_to_pixels);
+					let tessellation = square.as_ref().and_then(|square| WarpTessellation::new(&warp.mesh(square.size), square, recorder.size.as_dvec2()));
+
+					recorder.merge_beneath(content, &mut full, &mut filled, beneath.take());
+					let unwarped = full.take().unwrap_or_else(|| recorder.scale(content, 1.));
+
+					// Where its square collapses, or the patch reaches none of the image, it clears everything
+					let warped = |recorder: &mut PassRecorder, texture: wgpu::Texture| match (&square, &tessellation) {
+						(Some(square), Some(tessellation)) => recorder.warp_effect(texture, square, tessellation),
+						_ => {
+							let cleared = recorder.scale(&texture, 0.);
+							recorder.textures.release(texture);
+							cleared
+						}
+					};
+					full = Some(warped(&mut recorder, unwarped));
+					filled = filled.map(|filled| warped(&mut recorder, filled));
+				}
 				EffectOperation::Ripple { .. } | EffectOperation::Wave { .. } => {
 					let (Some(frame), Some((field, edge_mode))) = (&frame, DisplacementField::of(operation)) else {
 						continue;
@@ -786,6 +853,58 @@ impl EffectPasses {
 					let undisplaced = full.take().unwrap_or_else(|| recorder.scale(content, 1.));
 					full = Some(recorder.displace(undisplaced, Displacement::Maps(&maps), frame, edge_mode));
 					filled = filled.map(|filled| recorder.displace(filled, Displacement::Maps(&maps), frame, edge_mode));
+				}
+				EffectOperation::Pixelate { cell_size, offset } => {
+					// Cells no wider than a pixel along either axis hold a pixel each, so they change nothing
+					let Some(frame) = &frame else { continue };
+					if cell_size * graphic_types::effects::spans_along_axes(lengths_to_pixels).max_element() <= 1. {
+						continue;
+					}
+
+					recorder.merge_beneath(content, &mut full, &mut filled, beneath.take());
+					let unpixelated = full.take().unwrap_or_else(|| recorder.scale(content, 1.));
+					full = Some(recorder.pixelate(unpixelated, cell_size, offset, frame));
+					filled = filled.map(|filled| recorder.pixelate(filled, cell_size, offset, frame));
+				}
+				EffectOperation::ColorHalftone { .. } => {
+					let Some(frame) = &frame else { continue };
+					let Some(screens) = HalftoneScreen::of(operation, frame) else { continue };
+
+					// Each texel's share of the content that the fill left fades the printed dots, rather than printing the faded content's fainter dots
+					recorder.merge_beneath(content, &mut full, &mut filled, beneath.take());
+					let shares = (filled.as_ref()).map(|filled| {
+						recorder.run(
+							"fill_shares",
+							WORKING_FORMAT,
+							recorder.size,
+							filled,
+							None,
+							Some(full.as_ref().unwrap_or(content)),
+							Parameters::default(),
+						)
+					});
+					let unfaded = filled.take().map(|filled| {
+						let unfaded = recorder.run(
+							"at_full_coverage",
+							WORKING_FORMAT,
+							recorder.size,
+							&filled,
+							Some(full.as_ref().unwrap_or(content)),
+							None,
+							Parameters::default(),
+						);
+						recorder.textures.release(filled);
+						unfaded
+					});
+					let unprinted = full.take().unwrap_or_else(|| recorder.scale(content, 1.));
+					let printed = recorder.halftone(unprinted, &screens, frame);
+					if let (Some(shares), Some(unfaded)) = (shares, unfaded) {
+						let printed_filled = recorder.halftone(unfaded, &screens, frame);
+						let faded = recorder.run("faded_by_shares", WORKING_FORMAT, recorder.size, &printed_filled, Some(&printed), Some(&shares), Parameters::default());
+						[printed_filled, shares].into_iter().for_each(|texture| recorder.textures.release(texture));
+						filled = Some(faded);
+					}
+					full = Some(printed);
 				}
 				EffectOperation::Adjustment(_) => {
 					// A run of adjustments is carried out from its first row, in a pass for each standalone step and one for the steps between them
@@ -1092,6 +1211,21 @@ impl EffectPasses {
 		content: Option<&wgpu::TextureView>,
 		parameters: Parameters,
 	) {
+		let bind_group = self.bind_group(device, size, source, secondary, content, parameters);
+		let pipeline = self.pipeline(device, entry_point, format);
+		Self::draw(encoder, entry_point, target, &bind_group, &[(&pipeline, 3, 1)]);
+	}
+
+	/// The bind group of a pass into a target `size` texels across, reading the `source` view and optionally the `secondary` and `content` views.
+	fn bind_group(
+		&self,
+		device: &wgpu::Device,
+		size: UVec2,
+		source: &wgpu::TextureView,
+		secondary: Option<&wgpu::TextureView>,
+		content: Option<&wgpu::TextureView>,
+		parameters: Parameters,
+	) -> wgpu::BindGroup {
 		let parameters = Parameters {
 			target_to_uv: [1. / size.x as f32, 1. / size.y as f32],
 			..parameters
@@ -1103,7 +1237,7 @@ impl EffectPasses {
 			contents: bytemuck::bytes_of(&parameters),
 			usage: wgpu::BufferUsages::UNIFORM,
 		});
-		let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+		device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("vello_effects_bind_group"),
 			layout: &self.bind_group_layout,
 			entries: &[
@@ -1128,34 +1262,33 @@ impl EffectPasses {
 					resource: parameters_buffer.as_entire_binding(),
 				},
 			],
-		});
-
-		let pipeline = self.pipeline(device, entry_point, format);
-		draw_covering(encoder, entry_point, &pipeline, &bind_group, target);
+		})
 	}
-}
 
-/// Records a pass clearing `target` and drawing one triangle covering it with the `pipeline` reading the `bind_group`.
-fn draw_covering(encoder: &mut wgpu::CommandEncoder, label: &str, pipeline: &wgpu::RenderPipeline, bind_group: &wgpu::BindGroup, target: &wgpu::TextureView) {
-	let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-		label: Some(label),
-		color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-			view: target,
-			resolve_target: None,
-			ops: wgpu::Operations {
-				load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-				store: wgpu::StoreOp::Store,
-			},
-			depth_slice: None,
-		})],
-		depth_stencil_attachment: None,
-		timestamp_writes: None,
-		occlusion_query_set: None,
-		multiview_mask: None,
-	});
-	pass.set_pipeline(pipeline);
-	pass.set_bind_group(0, bind_group, &[]);
-	pass.draw(0..3, 0..1);
+	/// Records a render pass clearing `target` and then, for each of the `draws` in order, drawing its count of vertices through its pipeline its count of instances over.
+	fn draw(encoder: &mut wgpu::CommandEncoder, label: &str, target: &wgpu::TextureView, bind_group: &wgpu::BindGroup, draws: &[(&wgpu::RenderPipeline, u32, u32)]) {
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some(label),
+			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+				view: target,
+				resolve_target: None,
+				ops: wgpu::Operations {
+					load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+					store: wgpu::StoreOp::Store,
+				},
+				depth_slice: None,
+			})],
+			depth_stencil_attachment: None,
+			timestamp_writes: None,
+			occlusion_query_set: None,
+			multiview_mask: None,
+		});
+		pass.set_bind_group(0, bind_group, &[]);
+		for &(pipeline, vertices, instances) in draws {
+			pass.set_pipeline(pipeline);
+			pass.draw(0..vertices, 0..instances);
+		}
+	}
 }
 
 /// Whether an operation leaves the content as it is, by its settings alone or as a blur or bevel too slight to see at this scale.
@@ -1354,17 +1487,20 @@ impl PassRecorder<'_> {
 	}
 
 	/// The premultiplied color a glow filled with the gradient in `paint` paints at each pixel, from its `strength` after range and contour and its `raw` strength before them.
-	/// An outer glow `fades` out with its raw strength, matching the CPU's `glow_tint`.
-	fn gradient_glow_tint(&mut self, paint: &GlowFill, strength: &wgpu::Texture, raw: &wgpu::Texture, fades: bool) -> Option<wgpu::Texture> {
+	/// An outer glow `fades` out with its raw strength (the `content`), and a `grain` roughens it, kept within the reach that an inner glow's distances (then the `content`) give.
+	/// Matches the CPU's `glow_tint`.
+	fn gradient_glow_tint(&mut self, paint: &GlowFill, strength: &wgpu::Texture, content: &wgpu::Texture, fades: bool, grain: Option<&styles::GlowGrain>) -> Option<wgpu::Texture> {
 		let (samples, opacity) = paint.gradient_samples(GRADIENT_SAMPLES as usize)?;
 		let samples: Vec<half::f16> = samples.into_iter().flatten().map(half::f16::from_f32).collect();
 		let samples = self.row_texture("vello_effects_gradient", wgpu::TextureFormat::Rgba16Float, GRADIENT_SAMPLES, bytemuck::cast_slice(&samples));
 
 		let parameters = Parameters {
-			values: [if fades { 1. } else { 0. }, GRADIENT_GLOW_FADE as f32, opacity, 0.],
+			values: [if fades { 1. } else { 0. }, GRADIENT_GLOW_FADE as f32, opacity, grain.map_or(0., |grain| grain.amounts[0] as f32)],
+			amount: grain.map_or(0., |grain| grain.amounts[1] as f32),
+			taps: grain.map_or([[0.; 4]; PARAMETER_TAPS], styles::GlowGrain::taps),
 			..Default::default()
 		};
-		Some(self.run("gradient_glow_tint", WORKING_FORMAT, self.size, strength, Some(&samples), Some(raw), parameters))
+		Some(self.run("gradient_glow_tint", WORKING_FORMAT, self.size, strength, Some(&samples), Some(content), parameters))
 	}
 
 	/// Each pixel's distance from the `seeds` in `seed_values`, matching the CPU's distance passes, or far past `reach` pixels.
@@ -1685,7 +1821,7 @@ impl PassRecorder<'_> {
 		});
 
 		let pipeline = shaders.pipeline(self.device, prepared.shader, format);
-		draw_covering(&mut self.encoder, "adjust", &pipeline, &bind_group, target);
+		EffectPasses::draw(&mut self.encoder, "adjust", target, &bind_group, &[(&pipeline, 3, 1)]);
 
 		#[cfg(test)]
 		self.textures.drawn_passes.push("adjust");
