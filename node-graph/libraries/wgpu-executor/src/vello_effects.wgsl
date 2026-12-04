@@ -3,9 +3,9 @@
 struct Parameters {
 	// Converts a target pixel's position into the normalized coordinates the inputs are sampled at
 	target_to_uv: vec2<f32>,
-	// One step along the axis a kernel runs, in normalized coordinates
+	// One step along the axis a kernel runs, in normalized coordinates, or values described where a pass reads them
 	step: vec2<f32>,
-	// How far a silhouette is cast, in normalized coordinates
+	// How far a silhouette is cast, in normalized coordinates, or values described where a pass reads them
 	offset: vec2<f32>,
 	// A pass's scalar setting, like a scale factor, fill, opacity, or knockout cover, described where it reads it
 	amount: f32,
@@ -306,13 +306,17 @@ fn tint(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 	return parameters.color * textureLoad(source, vec2<i32>(position.xy), 0).r;
 }
 
-// Hides the coverage of what lies beneath behind the `content` at full strength, where the fill `amount` fades the content showing over it.
+// Hides the coverage of what lies beneath behind the `content` at full strength, where the fill `amount` (times the Blend If weight in `secondary`, with `values.x` 1) fades the content showing over it.
 // The faded content shows what's beneath through 1 - fill × alpha of it, of which only 1 - alpha may show this.
 @fragment
 fn knock_out(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 	let pixel = vec2<i32>(position.xy);
 	let alpha = textureLoad(content, pixel, 0).a;
-	let shown = (1. - alpha) / max(1. - parameters.amount * alpha, 1e-6);
+	var fill = parameters.amount;
+	if parameters.values.x > 0.5 {
+		fill *= textureLoad(secondary, pixel, 0).r;
+	}
+	let shown = (1. - alpha) / max(1. - fill * alpha, 1e-6);
 	return textureLoad(source, pixel, 0) * shown;
 }
 
@@ -427,14 +431,13 @@ fn composite_beneath(@builtin(position) position: vec4<f32>) -> @location(0) vec
 
 // The paint mixed with the backdrop by a blend mode besides the component ones, numbered in the order `BlendMode` declares them
 fn blend(backdrop: vec3<f32>, paint: vec3<f32>, mode: u32) -> vec3<f32> {
-	let average = vec3<f32>(1. / 3.);
 	switch mode {
-		// Darker Color and Lighter Color keep whichever whole color has the lower or higher mean
+		// Darker Color and Lighter Color keep whichever whole color has the lower or higher luma, the backdrop where they tie
 		case 5u: {
-			return select(paint, backdrop, dot(backdrop, average) <= dot(paint, average));
+			return select(paint, backdrop, luma(backdrop) <= luma(paint));
 		}
 		case 10u: {
-			return select(paint, backdrop, dot(backdrop, average) >= dot(paint, average));
+			return select(paint, backdrop, luma(backdrop) >= luma(paint));
 		}
 		default: {
 			return vec3<f32>(blend_channel(backdrop.r, paint.r, mode), blend_channel(backdrop.g, paint.g, mode), blend_channel(backdrop.b, paint.b, mode));
@@ -500,7 +503,7 @@ fn blend_channel(backdrop: f32, paint: f32, mode: u32) -> f32 {
 			result = select(max(2. * paint - 1., backdrop), min(2. * paint, backdrop), paint <= 0.5);
 		}
 		case 17u: {
-			result = select(1., 0., linear_light(backdrop, paint) < 0.5);
+			result = hard_mix(backdrop, paint, 1.);
 		}
 		// Difference, Exclusion, Subtract, Divide
 		case 18u: {
@@ -541,7 +544,11 @@ fn color_burn(backdrop: f32, paint: f32) -> f32 {
 	return 1. - min((1. - backdrop) / paint, 1.);
 }
 
+// A black backdrop stays black, and any other turns white under white paint, as the W3C formula orders them
 fn color_dodge(backdrop: f32, paint: f32) -> f32 {
+	if abs(backdrop) <= BLEND_EDGE_TOLERANCE {
+		return 0.;
+	}
 	if abs(paint - 1.) <= BLEND_EDGE_TOLERANCE {
 		return 1.;
 	}
@@ -562,6 +569,12 @@ fn soft_light(backdrop: f32, paint: f32) -> f32 {
 
 fn linear_light(backdrop: f32, paint: f32) -> f32 {
 	return select(2. * paint - 1. + backdrop, 2. * paint + backdrop - 1., paint <= 0.5);
+}
+
+// Hard Mix of a paint at `strength`, unclamped, whose ramp steepens to a 256th wide at full strength, matching the CPU's `blend_hard_mix_at_strength`
+fn hard_mix(backdrop: f32, paint: f32, strength: f32) -> f32 {
+	let steepness = 255. * strength / 256.;
+	return (backdrop - steepness * (1. - paint)) / (1. - steepness);
 }
 
 // Hue, Saturation, Color, and Luminosity on gamma-encoded channels, as the compositing specification constructs them
@@ -678,6 +691,17 @@ fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
 @fragment
 fn flood(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 	return parameters.color;
+}
+
+// Where a pixel at `position` lands in the scene's backdrop, in its pixels, placed by the linear map with the columns `step` and `offset`, then moved by `values.xy`
+fn backdrop_point(position: vec2<f32>) -> vec2<f32> {
+	return parameters.values.xy + mat2x2<f32>(parameters.step, parameters.offset) * position;
+}
+
+// What lies beneath the content, sampled from the scene's backdrop (`source`) where each pixel lands
+@fragment
+fn sample_backdrop(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+	return textureSampleLevel(source, linear_sampler, backdrop_point(position.xy) / vec2<f32>(textureDimensions(source)), 0.);
 }
 
 // A tinted image cut to the full-strength `content`, for a piece within the content drawn in a layer of its own

@@ -4,6 +4,7 @@
 
 use crate::Graphic;
 use crate::adjustment::Adjustment;
+use crate::blend_if::BlendIfRanges;
 use crate::filters::{Convolution, NoiseDistribution};
 use crate::masks::{MaskMode, mask_feather_sigma};
 use crate::parameters::{ParameterVisitor, ReadParameters, WriteParameters};
@@ -64,7 +65,7 @@ pub enum EffectKind {
 	/// Keeps how much each pixel differs from a blur of those around it, around middle gray.
 	HighPass,
 	/// Scatters random offsets across the colors, fixed in place on the content.
-	AddNoise,
+	Speckle,
 	/// Shows a random scattering of the content fully opaque and hides the rest, more where it's more opaque.
 	Dissolve,
 	/// Smears the content along a line, as if it moved while being captured.
@@ -91,6 +92,10 @@ pub enum EffectKind {
 	Pixelate,
 	/// Prints each color channel of the content as dots on its own turned screen, as a press prints ink.
 	ColorHalftone,
+	/// Blurs what lies beneath the content within its silhouette, as if seen through frosted glass.
+	BackgroundBlur,
+	/// Shows the content only where its own colors, and those of what lies beneath it, fall within ranges of their channels.
+	BlendIf,
 	// The adjustments, which change each color of the content on its own, as their nodes of the same names do
 	Desaturate,
 	GammaCorrection,
@@ -134,7 +139,7 @@ impl std::fmt::Display for EffectKind {
 			Self::MinimumMaximum => "Minimum/Maximum",
 			Self::Sharpen => "Sharpen",
 			Self::HighPass => "High Pass",
-			Self::AddNoise => "Add Noise",
+			Self::Speckle => "Speckle",
 			Self::Dissolve => "Dissolve",
 			Self::MotionBlur => "Motion Blur",
 			Self::RadialBlur => "Radial Blur",
@@ -148,6 +153,8 @@ impl std::fmt::Display for EffectKind {
 			Self::Displace => "Displace",
 			Self::Pixelate => "Pixelate",
 			Self::ColorHalftone => "Color Halftone",
+			Self::BackgroundBlur => "Background Blur",
+			Self::BlendIf => "Blend If",
 			Self::Desaturate => "Desaturate",
 			Self::GammaCorrection => "Gamma Correction",
 			Self::MakeOpaque => "Make Opaque",
@@ -452,7 +459,7 @@ impl Effects {
 		self.effects().skip(rows.start).take(rows.len()).map(Effect::operation)
 	}
 
-	/// How far past the content the effects together can paint, in the effect space of a run of them.
+	/// How far past the content the effects together can paint, or a background blur among them reads what lies beneath, in the effect space of a run of them.
 	/// It leaves out what [`Effects::reach_around`] adds from the content's bounds and what it paints past its frame, for the effects relative to its extent.
 	pub fn reach(&self) -> f64 {
 		self.operations().map(|operation| operation.painted_reach()).sum()
@@ -1092,7 +1099,7 @@ pub enum EffectOperation {
 	HighPass {
 		radius: f64,
 	},
-	AddNoise {
+	Speckle {
 		/// Percent of full brightness.
 		amount: f64,
 		distribution: NoiseDistribution,
@@ -1228,6 +1235,17 @@ pub enum EffectOperation {
 		/// Percent of the spacing between dots that each screen's dots lie past the `offset` along both of its axes.
 		phase: f64,
 	},
+	/// Blurs the backdrop beneath the content within the content's silhouette, beneath the content and its effects.
+	BackgroundBlur {
+		/// The standard deviation of the Gaussian, or the half width of the box.
+		radius: f64,
+		/// Whether to average a box of pixels rather than weighting them by a Gaussian.
+		box_blur: bool,
+		/// Whether to blend the colors with their gamma encoding rather than in linear light.
+		gamma: bool,
+	},
+	/// Fades the content by how its own colors fall within ranges, as its fill does, and everything it draws by how the colors beneath fall within others, as its opacity does.
+	BlendIf(Box<BlendIfRanges>),
 	Adjustment(Adjustment),
 }
 
@@ -1271,7 +1289,7 @@ impl EffectOperation {
 			Self::MinimumMaximum { .. } => EffectKind::MinimumMaximum,
 			Self::Sharpen { .. } => EffectKind::Sharpen,
 			Self::HighPass { .. } => EffectKind::HighPass,
-			Self::AddNoise { .. } => EffectKind::AddNoise,
+			Self::Speckle { .. } => EffectKind::Speckle,
 			Self::Dissolve { .. } => EffectKind::Dissolve,
 			Self::MotionBlur { .. } => EffectKind::MotionBlur,
 			Self::RadialBlur { .. } => EffectKind::RadialBlur,
@@ -1285,6 +1303,8 @@ impl EffectOperation {
 			Self::Displace { .. } => EffectKind::Displace,
 			Self::Pixelate { .. } => EffectKind::Pixelate,
 			Self::ColorHalftone { .. } => EffectKind::ColorHalftone,
+			Self::BackgroundBlur { .. } => EffectKind::BackgroundBlur,
+			Self::BlendIf(_) => EffectKind::BlendIf,
 			Self::Adjustment(adjustment) => adjustment.kind(),
 		}
 	}
@@ -1315,7 +1335,7 @@ impl EffectOperation {
 	/// Whether this operation leaves the content as it is, like a blur of no radius or a shadow of no opacity.
 	pub fn changes_nothing(&self) -> bool {
 		match self {
-			Self::Blur { radius, .. } => *radius <= 0.,
+			Self::Blur { radius, .. } | Self::BackgroundBlur { radius, .. } => *radius <= 0.,
 			Self::DropShadow { color, .. } | Self::InnerShadow { color, .. } | Self::Satin { color, .. } => color.a() <= 0.,
 			Self::OuterGlow { color, noise, .. } | Self::InnerGlow { color, noise, .. } => GlowFill::of(color).is_none_or(|fill| fill.is_invisible(*noise)),
 			Self::Outline { paint, weight, contour_gradient, .. } => *weight <= 0. || OutlineFill::of(paint, *contour_gradient).is_none_or(|fill| fill.is_invisible()),
@@ -1363,16 +1383,27 @@ impl EffectOperation {
 			Self::Feather { distance } => *distance <= 0.,
 			Self::ConvolutionKernel { .. } => self.convolution().is_none(),
 			Self::Emboss { .. } | Self::FindEdges | Self::HighPass { .. } | Self::Dissolve { .. } | Self::Adjustment(_) => false,
-			Self::AddNoise { amount, .. } => *amount <= 0.,
+			Self::Speckle { amount, .. } => *amount <= 0.,
 			// The four neighbors lie a fixed distance away, so only the blur needs a radius
 			Self::Sharpen { amount, radius, edges_only, .. } => *amount <= 0. || (!*edges_only && *radius <= 0.),
 			Self::MinimumMaximum { radius, .. } => *radius <= 0.,
+			Self::BlendIf(ranges) => ranges.content.show_everything() && ranges.underlying.show_everything(),
 		}
 	}
 
 	/// Whether this is a blur varying its radius by a radius mask that draws something, rather than blurring the whole content evenly.
 	pub fn varies_blur_radius(&self) -> bool {
 		matches!(self, Self::Blur { radius_mask, .. } if !radius_mask.draws_nothing())
+	}
+
+	/// Whether this operation paints nothing past the content, whatever it reads there, like an inner shadow finding the edges it casts from.
+	pub fn paints_only_within_content(&self) -> bool {
+		match self {
+			Self::InnerShadow { .. } | Self::InnerGlow { .. } | Self::Satin { .. } | Self::Mask { .. } | Self::Feather { .. } | Self::BackgroundBlur { .. } => true,
+			Self::Outline { align, .. } => *align == StrokeAlign::Inside,
+			Self::BevelAndEmboss { style, .. } => *style == BevelStyle::InnerBevel,
+			_ => false,
+		}
 	}
 
 	/// Whether this operation reads the pixels around each one of the image the effects before it leave, like a blur or a warp, rather than casting from the content's shape or changing each pixel alone.
@@ -1383,7 +1414,7 @@ impl EffectOperation {
 				true
 			}
 			Self::ConvolutionKernel { .. } | Self::Emboss { .. } | Self::FindEdges | Self::MinimumMaximum { .. } | Self::Sharpen { .. } | Self::HighPass { .. } => true,
-			// Cast from the content's shape, reading a mask's own image or a feather's map, or changing each pixel alone
+			// Cast from the content's shape, reading a mask's or the backdrop's own image or a feather's map, or changing each pixel alone
 			Self::DropShadow { .. }
 			| Self::InnerShadow { .. }
 			| Self::OuterGlow { .. }
@@ -1392,7 +1423,7 @@ impl EffectOperation {
 			| Self::Outline { .. }
 			| Self::BevelAndEmboss { .. }
 			| Self::Feather { .. } => false,
-			Self::PaintOverlay { .. } | Self::Mask { .. } | Self::AddNoise { .. } | Self::Dissolve { .. } | Self::Adjustment(_) => false,
+			Self::PaintOverlay { .. } | Self::Mask { .. } | Self::BackgroundBlur { .. } | Self::Speckle { .. } | Self::Dissolve { .. } | Self::BlendIf(_) | Self::Adjustment(_) => false,
 		}
 	}
 
@@ -1429,8 +1460,9 @@ impl EffectOperation {
 	pub fn reach(&self) -> f64 {
 		match self {
 			// A box reaches its half width, and the pixel past it for a fractional one, while a Gaussian fades out over three standard deviations
-			Self::Blur { radius, box_blur: true, .. } => radius.max(0.) + 1.,
-			Self::Blur { radius, .. } => 3. * radius.max(0.),
+			Self::Blur { radius, box_blur: true, .. } | Self::BackgroundBlur { radius, box_blur: true, .. } => radius.max(0.) + 1.,
+			// A background blur reads as far past the content as its Gaussian reaches
+			Self::Blur { radius, .. } | Self::BackgroundBlur { radius, .. } => 3. * radius.max(0.),
 			// An inner shadow paints within the content but reads this far out to find the edges it casts from.
 			// Shadows and glows end within their size, past which a precise glow fades over one more unit.
 			Self::DropShadow { distance, size, .. } | Self::InnerShadow { distance, size, .. } => distance.abs() + size.max(0.) + 1.,
@@ -1459,7 +1491,7 @@ impl EffectOperation {
 			Self::Ripple { .. } | Self::Wave { .. } | Self::Displace { .. } => self.displacement_reach() + 1.,
 			// Within the frame they paint the content's own cells or dots, reading a cell's or a dot's area around each point there, which `Effects::source_region` finds
 			Self::Pixelate { .. } | Self::ColorHalftone { .. } => 0.,
-			Self::PaintOverlay { .. } | Self::AddNoise { .. } | Self::Dissolve { .. } | Self::Adjustment(_) => 0.,
+			Self::PaintOverlay { .. } | Self::Speckle { .. } | Self::Dissolve { .. } | Self::BlendIf(_) | Self::Adjustment(_) => 0.,
 		}
 	}
 
@@ -1516,7 +1548,7 @@ impl EffectOperation {
 		};
 
 		match &mut self {
-			Self::Blur { radius, .. } => finite(radius),
+			Self::Blur { radius, .. } | Self::BackgroundBlur { radius, .. } => finite(radius),
 			Self::DropShadow { angle, distance, spread, size, .. }
 			| Self::InnerShadow {
 				angle, distance, choke: spread, size, ..
@@ -1546,7 +1578,7 @@ impl EffectOperation {
 			Self::Emboss { angle, height, amount } => [angle, height, amount].into_iter().for_each(finite),
 			Self::MinimumMaximum { radius, .. } | Self::HighPass { radius } => finite(radius),
 			Self::Sharpen { amount, radius, threshold, .. } => [amount, radius, threshold].into_iter().for_each(finite),
-			Self::AddNoise { amount, .. } => finite(amount),
+			Self::Speckle { amount, .. } => finite(amount),
 			Self::Dissolve { opacity, .. } => finite(opacity),
 			Self::MotionBlur { angle, distance, .. } => [angle, distance].into_iter().for_each(finite),
 			Self::RadialBlur { amount, transform, .. } => {
@@ -1594,7 +1626,7 @@ impl EffectOperation {
 				offset,
 				phase,
 			} => [radius, red_angle, green_angle, blue_angle, &mut offset.x, &mut offset.y, phase].into_iter().for_each(finite),
-			Self::PaintOverlay { .. } | Self::ConvolutionKernel { .. } | Self::FindEdges | Self::Adjustment(_) => {}
+			Self::PaintOverlay { .. } | Self::ConvolutionKernel { .. } | Self::FindEdges | Self::BlendIf(_) | Self::Adjustment(_) => {}
 		}
 		self
 	}
@@ -1722,7 +1754,7 @@ impl EffectOperation {
 				edges_only: false,
 			},
 			EffectKind::HighPass => Self::HighPass { radius: 0. },
-			EffectKind::AddNoise => Self::AddNoise {
+			EffectKind::Speckle => Self::Speckle {
 				amount: 0.,
 				distribution: NoiseDistribution::default(),
 				monochromatic: false,
@@ -1801,6 +1833,12 @@ impl EffectOperation {
 				offset: DVec2::ZERO,
 				phase: 0.,
 			},
+			EffectKind::BackgroundBlur => Self::BackgroundBlur {
+				radius: 0.,
+				box_blur: false,
+				gamma: false,
+			},
+			EffectKind::BlendIf => Self::BlendIf(Box::default()),
 			EffectKind::Desaturate => Self::Adjustment(Adjustment::Desaturate { method: Default::default() }),
 			EffectKind::GammaCorrection => Self::Adjustment(Adjustment::GammaCorrection { gamma: 0., inverse: false }),
 			EffectKind::MakeOpaque => Self::Adjustment(Adjustment::MakeOpaque { strength: 0. }),
@@ -1850,6 +1888,11 @@ impl EffectOperation {
 			Self::Blur { radius_mask, radius, box_blur, gamma } => {
 				visitor.parameter("radius", radius, 0.);
 				visitor.parameter("radius_mask", radius_mask, Graphic::default());
+				visitor.parameter("box_blur", box_blur, false);
+				visitor.parameter("gamma", gamma, false);
+			}
+			Self::BackgroundBlur { radius, box_blur, gamma } => {
+				visitor.parameter("radius", radius, 10.);
 				visitor.parameter("box_blur", box_blur, false);
 				visitor.parameter("gamma", gamma, false);
 			}
@@ -2057,7 +2100,7 @@ impl EffectOperation {
 				visitor.parameter("edges_only", edges_only, false);
 			}
 			Self::HighPass { radius } => visitor.parameter("radius", radius, 10.),
-			Self::AddNoise {
+			Self::Speckle {
 				amount,
 				distribution,
 				monochromatic,
@@ -2183,6 +2226,7 @@ impl EffectOperation {
 				visitor.parameter("offset", offset, DVec2::ZERO);
 				visitor.parameter("phase", phase, 0.);
 			}
+			Self::BlendIf(ranges) => ranges.visit_parameters(visitor),
 			Self::Adjustment(adjustment) => adjustment.visit_parameters(visitor),
 		}
 	}
@@ -2192,6 +2236,23 @@ impl EffectOperation {
 mod tests {
 	use super::*;
 	use vector_types::{Gradient, GradientStop};
+
+	#[test]
+	fn box_blurs_reach_their_half_width_and_a_pixel_while_gaussians_reach_three_radii() {
+		let blur = |box_blur| EffectOperation::Blur {
+			radius_mask: Graphic::default(),
+			radius: 6.,
+			box_blur,
+			gamma: false,
+		};
+		let background_blur = |box_blur| EffectOperation::BackgroundBlur { radius: 6., box_blur, gamma: false };
+
+		// Whether it blurs the content or what lies beneath it, a blur reaches as far as its kernel reads
+		for (box_blur, reach) in [(true, 7.), (false, 18.)] {
+			assert_eq!(blur(box_blur).reach(), reach, "box: {box_blur}");
+			assert_eq!(background_blur(box_blur).reach(), reach, "box: {box_blur}");
+		}
+	}
 
 	#[test]
 	fn rows_round_trip_their_operations_eliding_defaults() {
@@ -2343,7 +2404,7 @@ mod tests {
 				threshold: 0.,
 				edges_only: true,
 			},
-			EffectOperation::AddNoise {
+			EffectOperation::Speckle {
 				amount: 40.,
 				distribution: NoiseDistribution::Gaussian,
 				monochromatic: true,
@@ -2436,10 +2497,16 @@ mod tests {
 				offset: DVec2::new(-4., 6.),
 				phase: 25.,
 			},
+			EffectOperation::BlendIf(Box::new({
+				let mut ranges = BlendIfRanges::default();
+				ranges.content.gray.range_start = 25.;
+				ranges.underlying.red.falloff_end = 80.;
+				ranges
+			})),
 		];
 
-		for operation in operations {
-			assert_eq!(Effect::new(&operation).operation(), operation);
+		for operation in &operations {
+			assert_eq!(Effect::new(operation).operation(), *operation);
 		}
 
 		// A solid paint decodes into the color overlay adjustment, which the Paint Overlay row also carries
@@ -2461,6 +2528,13 @@ mod tests {
 
 		let default_row = Effect::new(&EffectOperation::default_for(EffectKind::DropShadow));
 		assert_eq!(default_row.0.attributes().iter_any().count(), 0, "a default operation stamps no parameters");
+
+		// Blend If's ranges ride attributes named like its node's inputs
+		let blend_if = operations.iter().find(|operation| operation.kind() == EffectKind::BlendIf).unwrap();
+		let row = Effect::new(blend_if);
+		assert_eq!(row.0.attribute::<f64>("content_range_start"), Some(&25.));
+		assert_eq!(row.0.attribute::<f64>("red_underlying_falloff_end"), Some(&80.));
+		assert_eq!(row.0.attributes().iter_any().count(), 2);
 	}
 
 	#[test]
@@ -2778,6 +2852,16 @@ mod tests {
 		};
 		let runs: Vec<_> = effects.runs().into_iter().map(|(_, rows)| rows).collect();
 		assert_eq!(runs, vec![0..3, 3..4]);
+	}
+
+	#[test]
+	fn effects_painting_only_within_the_content_paint_nothing_past_it() {
+		// An inner shadow reads past the content to find the edges it casts from, but paints only within it
+		let (inner_shadow, drop_shadow) = (EffectOperation::default_for(EffectKind::InnerShadow), EffectOperation::default_for(EffectKind::DropShadow));
+		let painted = |effects: Effects| effects.reach_around_by(DAffine2::IDENTITY, [DVec2::ZERO; 2], 0., |operation| !operation.paints_only_within_content());
+		assert!(Effects::from_operations([inner_shadow.clone()]).reach() > 0.);
+		assert_eq!(painted(Effects::from_operations([inner_shadow.clone()])), DVec2::ZERO);
+		assert_eq!(painted(Effects::from_operations([inner_shadow, drop_shadow.clone()])), DVec2::splat(drop_shadow.reach()));
 	}
 
 	#[test]

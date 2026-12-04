@@ -1,5 +1,8 @@
-use crate::deferred_image::{self, DeferredImage, EffectMap};
+use crate::deferred_image::{self, DeferredContent, DeferredImage, EffectMap};
 use crate::render_ext::{PaintTarget, RenderExt};
+use crate::svg_backdrop::{self, OpenGroup, OpenGroups};
+use crate::svg_blend_if;
+use crate::svg_layer_blend::{self, SvgLayerBlend};
 use crate::to_peniko::{BlendModeExt, ToPenikoColor};
 use crate::vello_scene_builder::VelloSceneBuilder;
 use core_types::CacheHash;
@@ -24,7 +27,8 @@ use core_types::{
 use dyn_any::DynAny;
 use glam::{DAffine2, DMat2, DVec2};
 use graphene_resource::Resource;
-use graphic_types::effect_layers::{EffectLayers, LayerPart, PiecePlace, content_image_effects, is_pixel_filter, piece_blend_mode};
+use graphic_types::blend_if::{BlendIfRanges, ChannelRanges, blend_ifs_acting_before, fades_content, paint_overlay_folds, underlying_ranges};
+use graphic_types::effect_layers::{EffectLayers, LayerPart, PiecePlace, content_image_effects, effects_read_backdrop, is_pixel_filter, piece_blend_mode};
 use graphic_types::effects::{EffectCapture, GlowFill, effect_space, spans_along_axes};
 use graphic_types::filters::is_random_field_filter;
 use graphic_types::generator::GeneratorPattern;
@@ -43,7 +47,9 @@ use kurbo::{Affine, BezPath, Cap, Join, PathEl, Shape};
 use num_traits::Zero;
 use raster_kernels::effect_kernels::NEGLIGIBLE_LENGTH;
 use raster_kernels::raster_effects::adjusted_raster;
-use raster_kernels::value_effects::{adjusted_color, adjusted_gradient, adjustments, filled_color};
+use raster_kernels::value_effects::{
+	BlendIfStep, adjusted_color, adjusted_gradient, adjusted_gradient_with_blend_ifs, blend_ifs_span_runs, color_after_effects, filled_color_with_blend_ifs, gradient_after_effects,
+};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::FontRef as SkrifaFontRef;
@@ -130,10 +136,13 @@ impl<'a, T> ItemRef<'a, T> {
 		};
 
 		// Outline mode shows only geometry
-		let effects = self
-			.attribute::<Effects>(ATTR_EFFECTS)
-			.filter(|effects| !effects.change_nothing() && render_params.render_mode != RenderMode::Outline);
-		let blend_mode = self.attribute_cloned_or_default(ATTR_BLEND_MODE);
+		let outline = render_params.render_mode == RenderMode::Outline;
+		let stamped_effects = self.attribute::<Effects>(ATTR_EFFECTS);
+		let effects = stamped_effects.filter(|effects| !effects.change_nothing() && !outline);
+		let blend_mode: BlendMode = self.attribute_cloned_or_default(ATTR_BLEND_MODE);
+
+		// A layer reading what lies beneath to blend by its mode at its fill draws through an effects group, even of no effects
+		let effects = effects.or_else(|| (blend_mode.layer_reads_backdrop(fill) && !outline).then(|| stamped_effects.unwrap_or(no_effects())));
 
 		match effects {
 			Some(effects) => ItemCompositing {
@@ -190,6 +199,11 @@ impl<'a> ItemRef<'a, Vector> {
 		}
 	}
 
+	/// Whether SVG fills the item's faces, as its segments branch, rather than the interiors of its contours.
+	fn fills_faces(self) -> bool {
+		self.element().is_some_and(|vector| vector.use_face_fill(self.paths()))
+	}
+
 	/// The contours combined into one click target path, covering what the fill paints when `filled`.
 	fn target_path(self, filled: bool) -> Option<Arc<TargetPath>> {
 		let vector = self.element()?;
@@ -220,7 +234,14 @@ impl<'a> ItemRef<'a, Vector> {
 	}
 }
 
+/// No effects, for content whose blend mode draws it through an effects group anyway.
+fn no_effects() -> &'static Effects {
+	static NO_EFFECTS: std::sync::LazyLock<Effects> = std::sync::LazyLock::new(Effects::default);
+	&NO_EFFECTS
+}
+
 /// How an item composites: the alpha and blend mode of the layer it draws through, and the effects its content renders through.
+#[derive(Clone, Copy)]
 struct ItemCompositing<'a> {
 	opacity: f32,
 	blend_mode: BlendMode,
@@ -247,11 +268,41 @@ impl ItemCompositing<'_> {
 	}
 
 	/// This compositing for content clipped by the content beneath it, if `clipped`, which flattens every effect into the content's image so the clip cuts the whole result.
+	/// Inside the clip's layer, a mode that reads what lies beneath finds nothing there, so content with no effects but that mode draws normally.
 	fn clipped(self, clipped: bool) -> Self {
+		if clipped && let Some((_, fill)) = self.effects.filter(|(effects, fill)| self.blend_mode.layer_reads_backdrop(*fill) && effects.change_nothing()) {
+			return Self {
+				opacity: self.opacity * fill,
+				effects: None,
+				layered: false,
+				..self
+			};
+		}
+
 		Self {
 			layered: self.layered && !clipped,
 			..self
 		}
+	}
+
+	/// Blend If's ranges of what lies beneath, which fade all the item draws if it's `bounded`. As on the GPU, content without bounds reads nothing beneath it, which hides nothing.
+	fn underlying_ranges_read(&self, bounded: bool) -> Vec<ChannelRanges> {
+		match self.effects.filter(|_| bounded) {
+			Some((effects, _)) => underlying_ranges(&effects.operations().collect::<Vec<_>>()),
+			None => Vec::new(),
+		}
+	}
+
+	/// Whether the item's layer reads what lies beneath it to blend by its mode at its fill (see [`EffectLayers::content_reads_backdrop`]).
+	fn layer_reads_backdrop(&self) -> bool {
+		let fill = self.effects.map_or(1., |(_, fill)| fill);
+		self.layers().is_some_and(|layers| layers.content_reads_backdrop(fill))
+	}
+
+	/// Whether a layer of the effects' pieces, beneath the content, reads what lies beneath it to blend by its mode.
+	fn pieces_read_backdrop(&self) -> bool {
+		self.layers()
+			.is_some_and(|layers| layers.layers.iter().any(|layer| !layer.holds_content() && layer.blend_mode.reads_backdrop()))
 	}
 
 	/// Whether the effects group draws the item's opacity and blend mode itself, as its layers blend onto what lies beneath, so the item pushes no layer of its own.
@@ -273,13 +324,14 @@ impl ItemCompositing<'_> {
 			return Vec::new();
 		};
 
-		(effects.operations().enumerate())
+		let operations: Vec<EffectOperation> = effects.operations().collect();
+		(operations.iter().cloned().enumerate())
 			.map_while(|(index, operation)| {
 				let flattened = index < layers.flattened;
 				match operation {
 					EffectOperation::Adjustment(adjustment @ Adjustment::ColorOverlay { .. }) => {
 						let with_content = flattened || layers.layer_of(EffectCapture { index, plane: 0 }) == layers.content_layer();
-						(fill == 1. && with_content).then_some(adjustment)
+						(fill == 1. && with_content && paint_overlay_folds(&operations, index)).then_some(adjustment)
 					}
 					EffectOperation::Adjustment(adjustment) if flattened && (fill == 1. || raster_kernels::adjustments::preserves_alpha(&adjustment)) => Some(adjustment),
 					_ => None,
@@ -306,7 +358,8 @@ impl ItemCompositing<'_> {
 	fn with_remaining_effects<'b>(&self, remaining: &'b Effects) -> ItemCompositing<'b> {
 		let fill = self.effects.map_or(1., |(_, fill)| fill);
 
-		match remaining.change_nothing() {
+		// A mode that reads what lies beneath keeps the effects group to blend through
+		match remaining.change_nothing() && !(self.blend_mode.layer_reads_backdrop(fill) && self.layered) {
 			true => ItemCompositing {
 				opacity: self.opacity * fill,
 				effects: None,
@@ -407,11 +460,24 @@ impl ItemCompositing<'_> {
 		self.opacity * self.effects.map_or(1., |(_, fill)| fill)
 	}
 
-	/// How an endless item (a color or gradient filling everything) draws, alike in SVG and Vello, from the layers its effects plan.
+	/// How an endless item (a color or gradient filling everything) draws, alike in SVG and Vello, from the layers its effects plan as one run (see [`carried_out_in_view`]).
 	/// Its other effects, mostly casting from edges it lacks, are left undone.
 	fn endless_paint(&self) -> EndlessPaint {
+		let blend_ifs_fade = self.effects.is_some_and(|(effects, _)| fades_content(&effects.operations().collect::<Vec<_>>()));
+		self.endless_paint_where(blend_ifs_fade)
+	}
+
+	/// [`Self::endless_paint`] for an endless `color`, which the Blend Ifs fade only if its one weight is partial, unlike a gradient's weight varying along its ramp.
+	fn endless_color_paint(&self, color: Color) -> EndlessPaint {
+		let unfaded = self.endless_paint_where(false);
+		if unfaded.blend_if_weight(color) < 1. { self.endless_paint_where(true) } else { unfaded }
+	}
+
+	/// [`Self::endless_paint`] where the Blend Ifs fade the content if `blend_ifs_fade`, as a fill does.
+	fn endless_paint_where(&self, blend_ifs_fade: bool) -> EndlessPaint {
 		let mut paint = EndlessPaint {
 			adjustments: Vec::new(),
+			blend_ifs: Vec::new(),
 			fill: 1.,
 			opacity: self.opacity,
 			blend_mode: self.blend_mode,
@@ -422,14 +488,21 @@ impl ItemCompositing<'_> {
 		paint.fill = fill;
 		paint.blend_mode = content_layer.map_or(self.blend_mode, |layer| layers.layers[layer].blend_mode);
 
-		// Below a full fill, a blended overlay in the content's layer and every one after it paint over everything, which is exact for a paint covering everything
+		// Where a fill or a Blend If fades the content, a blended overlay in its layer and every one after paint over everything, exact for a paint covering everything
 		let mut over_everything = false;
-		for (index, operation) in effects.operations().enumerate() {
+		let operations: Vec<EffectOperation> = effects.operations().collect();
+		let faded = fill < 1. || blend_ifs_fade;
+		for (index, operation) in operations.iter().cloned().enumerate() {
+			// A solid color has one weight, and a gradient one along its ramp, of the paint as the adjustments before the Blend If leave it
+			for ranges in blend_ifs_acting_before(&operations, index).into_iter().filter(|ranges| !ranges.content.show_everything()) {
+				paint.blend_ifs.push((paint.adjustments.len(), BlendIfStep::Fade(ranges.content)));
+			}
+
 			let EffectOperation::Adjustment(adjustment) = operation else { continue };
 			let capture = EffectCapture { index, plane: 0 };
 			let in_content_layer = content_layer.is_some_and(|layer| layers.layers[layer].parts.iter().any(|part| matches!(part, LayerPart::Piece(piece) if piece.capture == capture)));
 			let piece = layers.piece(capture).map(|(_, piece)| piece);
-			over_everything |= fill < 1. && in_content_layer && piece.is_some_and(|piece| piece.blend_mode != BlendMode::Normal);
+			over_everything |= faded && in_content_layer && piece.is_some_and(|piece| piece.blend_mode != BlendMode::Normal);
 
 			match (adjustment, piece) {
 				// A solid paint overlay in a layer of its own paints over everything beneath it
@@ -490,15 +563,26 @@ impl ItemCompositing<'_> {
 		// Effects change nothing visible about content without edges, like a color or gradient layer filling everything
 		let RenderBoundingBox::Rectangle(bounds) = bounds() else { return None };
 
-		self.svg_filters_within(render, render_params, bounds, content)
+		self.svg_filters_within(render, render_params, bounds, true, content)
 	}
 
-	/// Writes the SVG filters and masks as [`Self::svg_filters`] does, within `bounds` in the current user space.
-	fn svg_filters_within(&self, render: &mut SvgRender, render_params: &RenderParams, bounds: [DVec2; 2], content: impl FnOnce(bool) -> Graphic) -> Option<SvgEffects> {
+	/// Writes the SVG filters and masks as [`Self::svg_filters`] does, within `bounds` in the current user space. Unless `bounded`, the content is endless and reads nothing beneath it, as on the GPU.
+	fn svg_filters_within(&self, render: &mut SvgRender, render_params: &RenderParams, bounds: [DVec2; 2], bounded: bool, content: impl FnOnce(bool) -> Graphic) -> Option<SvgEffects> {
 		let (effects, fill) = self.effects?;
 
-		// Each run's filter measures in its effect space, which a group's transform sets up unless the content is only moved since the effects were stamped
-		let runs = svg_runs(effects);
+		// A mode `mix-blend-mode` lacks blends the content's layer onto what lies beneath, and a fill moving it toward the mode's neutral color leaves it at full strength for the blend
+		let blends_onto_backdrop = self.layered && bounded && self.layer_reads_backdrop();
+		let (fill, blend_fill) = match blends_onto_backdrop && self.blend_mode.fill_moves_layer_toward_neutral() {
+			true => (1., fill),
+			false => (fill, 1.),
+		};
+
+		// Each run's filter measures in its effect space, which a group's transform sets up unless the content is only moved since the effects were stamped.
+		// Content without effects, drawn through them for its blend mode, takes one run of none in its own space.
+		let mut runs = svg_runs(effects);
+		if runs.is_empty() {
+			runs.push((self.content_transform, 0..0));
+		}
 		let spaces: Vec<DAffine2> = runs.iter().map(|(stamped_transform, _)| effect_space(self.content_transform, *stamped_transform)).collect();
 		if spaces.iter().any(|space| !space.matrix2.determinant().is_normal()) {
 			return None;
@@ -513,7 +597,22 @@ impl ItemCompositing<'_> {
 		// Masks leading or trailing the other effects become SVG's own masks around the filters, which carry out those between.
 		// SVG's own masks measure in the user space, so effects measuring in a space of their own leave every mask to the filters.
 		let (leading_masks, trailing_masks) = if transformed { (0..0, effects.len()..effects.len()) } else { masks::native_masks(effects) };
+
+		// Blend If's ranges of what lies beneath fade every layer by a mask copying it before any of the item is drawn
+		let underlying = self.underlying_ranges_read(bounded);
+		let blend_if_mask = (!underlying.is_empty())
+			.then(|| svg_blend_if::underlying_mask(render, &underlying, bounds, self.reach_around(bounds, 0.), render_params))
+			.flatten();
+
+		// Each layer takes one mask, so beside Blend If's the masks trailing the effects are carried out in the filters instead
+		let trailing_masks = if blend_if_mask.is_some() { effects.len()..effects.len() } else { trailing_masks };
 		let filtered = leading_masks.end..trailing_masks.start;
+
+		// That blend, and those of pieces in modes `mix-blend-mode` lacks, read one copy of what lies beneath, taken before any of the item is drawn, over its reach and a document pixel more
+		let layer_blend = (blends_onto_backdrop || (self.layered && bounded && self.pieces_read_backdrop())).then(|| {
+			let reach = self.reach_around(bounds, 0.) + spans_along_axes(render.transform.matrix2.inverse());
+			SvgLayerBlend::new(render, render_params, self.blend_mode, [bounds[0] - reach, bounds[1] + reach], blend_fill as f64)
+		});
 
 		// The effects' drawn paints as markup in a run's effect space, where the content's placement places those following it.
 		// The markup of SVG's own masks lies in the document, where the maps and images of its own effects reach it, unlike markup a filter embeds as an image.
@@ -525,7 +624,7 @@ impl ItemCompositing<'_> {
 		};
 		let in_document = !render_params.inside_pattern && !render.drawing_deferred_markup;
 		let user_to_document = render.transform;
-		let paints_in = |render: &mut SvgRender, rows: &Range<usize>, space: DAffine2, user_to_space: DAffine2| -> Vec<String> {
+		let paints_in = |render: &mut SvgRender, rows: &Range<usize>, fading_rows: &Range<usize>, space: DAffine2, user_to_space: DAffine2| -> Vec<String> {
 			let space_to_document = spans_along_axes((user_to_document * space).matrix2).max_element();
 			let mut paints = Vec::new();
 			for (index, operation) in (rows.clone()).zip(effects.operations_in(rows.clone())) {
@@ -536,7 +635,7 @@ impl ItemCompositing<'_> {
 				};
 
 				// The maps of a live mask graphic's own effects cover past the view as far as its feather, the effects after a leading one, and the groups around the content read it
-				let live = in_document && (leading_masks.contains(&index) || trailing_masks.contains(&index));
+				let live = in_document && (leading_masks.contains(&index) || trailing_masks.contains(&index) || fading_rows.contains(&index));
 				let read_after = if leading_masks.contains(&index) {
 					effects.after(index + 1).read_reach(user_to_document * self.content_transform)
 				} else {
@@ -563,9 +662,16 @@ impl ItemCompositing<'_> {
 		// Filters on the pixel lattice run natively only for an export at full size whose filter space is the document's
 		let full_size_export = render_params.for_export && [0., 1.].contains(&render_params.scale) && render_params.viewport_zoom.is_none_or(|zoom| zoom == 1.);
 
+		// The GPU reads what lies beneath for every row of its last run, so the last split draws it for the splits before it too
+		let reading_rows = effects.runs().last().map_or(0, |(_, rows)| rows.start)..effects.len();
+		let reading_split = runs.iter().position(|(_, rows)| rows.start == reading_rows.start).unwrap_or_default();
+		let reading_run = effects.run(reading_rows.clone());
+		let (mut reads_backdrop, mut reading_bounds, mut reading_paints) = (false, bounds, Vec::new());
+
 		let (mut build_content, mut built_content) = (Some(content), None);
 		let (mut inner, mut layers) = (Vec::with_capacity(runs.len() - 1), Vec::new());
 		let (mut leading_mask, mut trailing_mask) = (None, None);
+		let (mut backdrop, mut backdrop_masks, mut layer_fade_mask) = (None, Vec::new(), None);
 		let (mut region, mut region_to_space) = (bounds, DAffine2::IDENTITY);
 		for (index, ((_, rows), space)) in runs.iter().zip(&spaces).enumerate() {
 			// The run's content is the content itself or the result of the runs before it, in its effect space
@@ -573,24 +679,54 @@ impl ItemCompositing<'_> {
 			let to_space = if index == 0 { user_to_space } else { user_to_space * region_to_space };
 			let content_bounds = (to_space * Quad::from_box(region)).bounding_box();
 			let run_fill = if index == faded_run { fill } else { 1. };
+			if index == reading_split {
+				reading_bounds = content_bounds;
+			}
 
-			// Only the last run draws layers, in the item's opacity and blend mode, while those within it flatten into its content
+			// Only the last run draws layers, those the GPU plans for its whole last run, while those within it flatten into its content
 			let run = effects.run(rows.clone());
 			let last = index == runs.len() - 1;
 			let (run_layers, opacity) = match last {
-				true => (EffectLayers::plan(&run, self.blend_mode, run_fill, self.layered), self.opacity),
+				true => {
+					let reading_layers = EffectLayers::plan(&reading_run, self.blend_mode, run_fill, self.layered);
+					reads_backdrop = reading_layers.reads_backdrop() || blends_onto_backdrop;
+					(layers_of_last_split(reading_layers, rows.start - reading_rows.start), self.opacity)
+				}
 				false => (EffectLayers::plan(&run, BlendMode::Normal, run_fill, false), 1.),
 			};
-			let paints = paints_in(render, rows, *space, user_to_space);
 
 			// The screen pixels a length in the filter's user space spans, by the canvas images' scale
 			let space_to_document = if transformed { render.transform * *space } else { render.transform };
 			let pixels_per_length = render_params.canvas_image_scale * space_to_document.matrix2.determinant().abs().sqrt();
 
-			// The filters carry out the effects between the native masks, so with only masks at a full fill there are none
+			// What lies beneath, filtered and cut to the content, is copied before any of the item is drawn, so the copy holds none of it
+			if last && bounded && reads_backdrop {
+				backdrop = svg_backdrop::backdrop_markup(render, &reading_run, reading_bounds, transformed.then_some(*space), pixels_per_length, render_params);
+			}
+			// The trailing masks then fade the copy with the content as one finished layer, as on the GPU, from a group around both
+			let fading = Some(run_layers.trailing_masks.clone()).filter(|rows| backdrop.is_some() && !rows.is_empty());
+			let fading_rows = fading.as_ref().map_or(0..0, |fading| rows.start + fading.start..rows.start + fading.end);
+			let paints = paints_in(render, rows, &fading_rows, *space, user_to_space);
+			if index >= reading_split {
+				reading_paints.extend(paints.iter().cloned());
+			}
+
+			// The filters carry out the effects between the native masks, other than those reading what lies beneath, so with only those at a full fill there are none
 			let run_filtered = filtered.start.clamp(rows.start, rows.end) - rows.start..filtered.end.clamp(rows.start, rows.end) - rows.start;
-			let needs_filter = !run_filtered.is_empty() || run_fill < 1.;
+			let reads_only_beneath = |operation: &EffectOperation| match operation {
+				EffectOperation::BackgroundBlur { .. } => true,
+				EffectOperation::BlendIf(ranges) => ranges.content.show_everything(),
+				_ => false,
+			};
+			let filters_content = (run.operations_in(run_filtered.clone())).any(|operation| !operation.changes_nothing() && !reads_only_beneath(&operation));
+			let needs_filter = filters_content || run_fill < 1.;
 			let pixel_exact = full_size_export && space_to_document.matrix2 == DMat2::IDENTITY;
+
+			// The content's layer leaves the fading masks to the group around it and the copy
+			let layer_filtered = |layer: usize| match &fading {
+				Some(fading) if run_layers.layers[layer].holds_content() => run_filtered.start..run_filtered.end.min(fading.start),
+				_ => run_filtered.clone(),
+			};
 			let filters: Vec<Option<SvgEffectsFilter>> = (0..run_layers.layers.len())
 				.map(|layer| match needs_filter {
 					true => write_svg_effects_filter_on_lattice(
@@ -603,7 +739,7 @@ impl ItemCompositing<'_> {
 						content_bounds,
 						rows.start,
 						&paints,
-						run_filtered.clone(),
+						layer_filtered(layer),
 						pixels_per_length,
 						pixel_exact,
 					)
@@ -611,8 +747,32 @@ impl ItemCompositing<'_> {
 					false => Some(None),
 				})
 				.collect::<Option<_>>()?;
+			// What lies beneath takes the masks its cut lacks, but the fading ones: past the leading ones, or in a space of its own, all the GPU's last run's
 			if !transformed {
-				[leading_mask, trailing_mask] = masks::write_native_masks(&mut render.svg_defs, effects, [leading_masks.clone(), trailing_masks.clone()], &paints, bounds);
+				let fading_masks = fading.clone().unwrap_or(effects.len()..effects.len());
+				let between_masks = if backdrop.is_some() {
+					leading_masks.end..trailing_masks.start.min(fading_masks.start)
+				} else {
+					0..0
+				};
+
+				// The fading masks are the trailing ones, written once, unless a row changing nothing splits them
+				let distinct_fading_masks = if fading_masks == trailing_masks { 0..0 } else { fading_masks };
+				let ranges = [leading_masks.clone(), trailing_masks.clone(), between_masks, distinct_fading_masks];
+				let [leading, trailing, between, distinct_fading] = masks::write_native_masks(&mut render.svg_defs, effects, ranges, &paints, bounds);
+
+				layer_fade_mask = distinct_fading.or_else(|| trailing.clone().filter(|_| fading.is_some()));
+				backdrop_masks = [between, trailing.clone().filter(|_| backdrop.is_some() && fading.is_none())].into_iter().flatten().collect();
+				(leading_mask, trailing_mask) = (leading, trailing);
+			} else if last && backdrop.is_some() {
+				// The rows of the GPU's last run, which the last split starts partway into
+				let split_start = rows.start - reading_rows.start;
+				let fading_masks = fading.map_or(reading_run.len()..reading_run.len(), |fading| split_start + fading.start..split_start + fading.end);
+
+				let ranges = [0..fading_masks.start, fading_masks];
+				let [cutting, fading_mask] = masks::write_native_masks(&mut render.svg_defs, &reading_run, ranges, &reading_paints, reading_bounds);
+				backdrop_masks = cutting.into_iter().collect();
+				layer_fade_mask = fading_mask;
 			}
 
 			// A paint's markup is embedded as an image, where no map can reach its placeholders, and deferred content's image already covers its effects
@@ -657,17 +817,29 @@ impl ItemCompositing<'_> {
 			}
 		}
 
+		let content_id = (layers.len() > 1).then(|| format!("effects-content-{}", generate_uuid()));
+
 		Some(SvgEffects {
 			inner,
 			layers,
 			spaces: transformed.then_some(spaces),
+			content_id,
+			draws_to_canvases: render_params.to_canvas(),
 			leading_mask,
 			trailing_mask,
+			layer_fade_mask,
+			reads_backdrop,
+			backdrop,
+			backdrop_cut_depth: reading_split,
+			backdrop_masks,
+			blend_if_mask,
+			layer_blend,
+			content_blends: blends_onto_backdrop,
 		})
 	}
 }
 
-/// What the SVG groups drawing an item's content take to carry out its effects.
+/// The layers of an item's effects in SVG, siblings that each blend onto what lies beneath the item, with what their groups take to carry out the effects.
 struct SvgEffects {
 	/// The filter references of the runs before the last (see [`Effects::runs`]), innermost first, each flattening its effects into the content of the run around it, as [`SvgLayer::filters`] are.
 	inner: Vec<Vec<String>>,
@@ -675,10 +847,30 @@ struct SvgEffects {
 	layers: Vec<SvgLayer>,
 	/// Each run's effect space placed in the user space, innermost first, when groups have to transform into them.
 	spaces: Option<Vec<DAffine2>>,
+	/// The ID the content's markup takes for the other layers to reference, if there are others.
+	content_id: Option<String>,
+	/// Whether images draw to canvases, as in the viewport, where the image of deferred content draws to one too.
+	draws_to_canvases: bool,
 	/// The reference for the mask of a group wrapping the content's own markup, for the masks before the filters' effects.
 	leading_mask: Option<String>,
 	/// The reference for the layers' own `mask` attribute, which applies after their filters, for the masks after the filters' effects.
 	trailing_mask: Option<String>,
+	/// The reference for the mask fading the content's finished layer, what lies beneath it included, from a group around both in the last run's effect space.
+	layer_fade_mask: Option<String>,
+	/// Whether the effects read what lies beneath, for which the GPU isolates the content, copied here or not.
+	reads_backdrop: bool,
+	/// What lies beneath the item, filtered and cut to the content, at the bottom of the content's layer.
+	backdrop: Option<svg_backdrop::SvgBackdrop>,
+	/// How many of the inner runs' groups the content cutting what lies beneath is drawn through: those of the GPU's runs before its last.
+	backdrop_cut_depth: usize,
+	/// The references for the masks cutting what lies beneath that the content cutting it isn't drawn through, in the last run's effect space.
+	backdrop_masks: Vec<String>,
+	/// The reference for the mask fading every layer by Blend If's ranges of what lies beneath, if any.
+	blend_if_mask: Option<String>,
+	/// What the layers blending by modes `mix-blend-mode` lacks blend onto, in the content's mode, if any do.
+	layer_blend: Option<SvgLayerBlend>,
+	/// Whether the content's layer is one of them.
+	content_blends: bool,
 }
 
 /// One layer of an item's effects in SVG: a group filtering the content into the layer, blending by its mode.
@@ -717,7 +909,15 @@ fn draw_effect_runs(
 	draw_paint: &dyn Fn(usize, &mut VelloSceneBuilder),
 	draw: &mut dyn FnMut(&mut VelloSceneBuilder),
 ) {
-	let Some(((stamped_transform, rows), earlier)) = runs.split_last() else { return draw(scene) };
+	// Content without effects draws through a group of its own for a blend mode reading what lies beneath, though without bounds it reads nothing, as in SVG, so it draws natively faded by its fill
+	let Some(((stamped_transform, rows), earlier)) = runs.split_last() else {
+		if bounds.is_none() {
+			scene.push_viewport_layer(blend_mode.to_peniko(), opacity * fill);
+			draw(scene);
+			return scene.pop_layer();
+		}
+		return scene.draw_effects(effects, fill, opacity, blend_mode, layered, bounds, DAffine2::IDENTITY, frame, &mut |_, _| {}, draw);
+	};
 	let space = effect_space(content_transform, *stamped_transform);
 	let run = effects.run(rows.clone());
 
@@ -729,15 +929,53 @@ fn draw_effect_runs(
 		return scene.draw_effects(&run, fill, opacity, blend_mode, layered, bounds, space, frame, &mut draw_run_paint, draw);
 	}
 
+	// Blending onto what lies beneath, a fill moving the content toward neutral leaves the runs within at full strength
+	let blends_onto_backdrop = layered && bounds.is_some() && EffectLayers::plan(&run, blend_mode, fill, layered).content_reads_backdrop(fill);
+	let (inner_fill, outer_fill) = match blends_onto_backdrop && blend_mode.fill_moves_layer_toward_neutral() {
+		true => (1., fill),
+		false => (fill, 1.),
+	};
+
 	// The runs before this one paint past the content, which this run then reaches from
 	let content_bounds = bounds.map_or([DVec2::ZERO; 2], |bounds| [DVec2::new(bounds.x0, bounds.y0), DVec2::new(bounds.x1, bounds.y1)]);
-	let earlier_reach = effects.run(0..rows.start).reach_around(content_transform, content_bounds, frame.map_or(0., |(_, overhang)| overhang));
+	let earlier_effects = effects.run(0..rows.start);
+	let earlier_reach = earlier_effects.reach_around(content_transform, content_bounds, frame.map_or(0., |(_, overhang)| overhang));
 	let earlier_bounds = bounds.map(|bounds| bounds.inflate(earlier_reach.x, earlier_reach.y));
 	let earlier_frame = frame.map(|(frame, overhang)| (frame, overhang + earlier_reach.max_element()));
-	scene.draw_effects(&run, 1., opacity, blend_mode, layered, earlier_bounds, space, earlier_frame, &mut draw_run_paint, &mut |scene| {
-		let flattened = (1., BlendMode::Normal, false);
-		draw_effect_runs(scene, effects, earlier, fill, flattened, content_transform, bounds, frame, draw_paint, draw)
-	});
+
+	// Blend If's ranges of what lies beneath fade every layer the item draws, as in SVG, so those stamped in the runs within join this run, which reads what lies beneath
+	let mut run = run.into_owned();
+	for operation in earlier_effects.operations() {
+		if let EffectOperation::BlendIf(ranges) = operation
+			&& !ranges.underlying.show_everything()
+		{
+			let underlying = EffectOperation::BlendIf(Box::new(BlendIfRanges {
+				content: Default::default(),
+				..*ranges
+			}));
+			let row = Item::new_from_element(graphic_types::Effect::new(&underlying)).with_attribute(ATTR_TRANSFORM, *stamped_transform);
+			run.0.push(row);
+		}
+	}
+	scene.draw_effects(
+		&run,
+		outer_fill,
+		opacity,
+		blend_mode,
+		layered,
+		earlier_bounds,
+		space,
+		earlier_frame,
+		&mut draw_run_paint,
+		&mut |scene| {
+			let flattened = (1., BlendMode::Normal, false);
+
+			// The runs within are drawn into this run's content, over nothing of their own, so they read nothing beneath them, as in SVG
+			scene.draw_placed(kurbo::Affine::IDENTITY, |scene| {
+				draw_effect_runs(scene, effects, earlier, inner_fill, flattened, content_transform, bounds, frame, draw_paint, draw)
+			});
+		},
+	);
 }
 
 /// The item as content of its own, without the opacity and blend mode that act on its effects' result as a whole, which an image of it takes instead.
@@ -752,6 +990,8 @@ fn without_opacity_and_blend_mode<T>(item: ItemRef<'_, T>, element: T) -> Item<T
 /// in a layer of `opacity` and `blend_mode`, then each solid paint overlay in a layer of its own, a color over everything in that opacity and its own mode.
 struct EndlessPaint {
 	adjustments: Vec<Adjustment>,
+	/// The content ranges of each Blend If, after how many of the adjustments it reads the paint's colors.
+	blend_ifs: Vec<(usize, BlendIfStep)>,
 	fill: f32,
 	opacity: f32,
 	blend_mode: BlendMode,
@@ -762,10 +1002,33 @@ struct EndlessPaint {
 impl EndlessPaint {
 	/// The fill to carry out along a gradient's ramp and the opacity of its layer. With nothing to carry out, the fill fades the layer instead, sparing a resampled ramp.
 	fn ramp_fill_and_opacity(&self) -> (f32, f32) {
-		match self.adjustments.is_empty() {
+		match self.adjustments.is_empty() && self.blend_ifs.is_empty() {
 			true => (1., self.opacity * self.fill),
 			false => (self.fill, self.opacity),
 		}
+	}
+
+	/// How strongly the Blend Ifs show the paint where it's `color`, each reading the color as the adjustments before it leave it.
+	fn blend_if_weight(&self, color: Color) -> f32 {
+		(self.blend_ifs.iter())
+			.filter_map(|(before, step)| match step {
+				BlendIfStep::Fade(ranges) => {
+					let [red, green, blue, _] = adjusted_color(color, &self.adjustments[..*before]).to_gamma_srgb_channels();
+					Some(ranges.weight([red, green, blue].map(f64::from)) as f32)
+				}
+				BlendIfStep::NextRun => None,
+			})
+			.product()
+	}
+
+	/// The color the paint shows where it's `color`, with the adjustments carried out over it and faded by the `fill`, and by each Blend If where it reads the paint.
+	fn shown_color(&self, color: Color, fill: f32) -> Color {
+		filled_color_with_blend_ifs(color, &self.adjustments, &self.blend_ifs, fill)
+	}
+
+	/// The gradient with the adjustments carried out along its ramp and faded as [`Self::shown_color`] fades a color, with the settings to read it with, or `None` with nothing to carry out.
+	fn adjusted_gradient(&self, gradient: &Gradient, settings: GradientSettings, fill: f32) -> Option<(Gradient, GradientSettings)> {
+		adjusted_gradient_with_blend_ifs(gradient, settings, &self.adjustments, &self.blend_ifs, fill)
 	}
 }
 
@@ -840,7 +1103,11 @@ fn nested_effects_reach(graphic: &Graphic, transform: DAffine2, counts: fn(&Effe
 /// The bounds of the items in `list`, as [`graphic_list_bounding_box`] finds them, each grown to the frames its effects and those nested anywhere inside it paint anywhere in, and by how far they paint past it.
 /// Without `maps_resolved`, as in an SVG with no GPU to render its maps and images, only the effects SVG then draws past the content count (see [`svg_draws_past_content`]).
 pub fn graphic_list_painted_bounds(list: &List<Graphic>, maps_resolved: bool) -> RenderBoundingBox {
-	let counts: fn(&EffectOperation) -> bool = if maps_resolved { |_| true } else { svg_draws_past_content };
+	let counts: fn(&EffectOperation) -> bool = if maps_resolved {
+		|operation| !operation.paints_only_within_content()
+	} else {
+		svg_draws_past_content
+	};
 
 	let item_bounds = |index| {
 		let element = list.element(index)?;
@@ -865,7 +1132,7 @@ pub fn graphic_list_painted_bounds(list: &List<Graphic>, maps_resolved: bool) ->
 	}
 }
 
-/// The effects' runs (see [`Effects::runs`]), split before each Gaussian blur varying its radius with other effects before it in its run, which it flattens anyway.
+/// The effects' runs (see [`Effects::runs`]), split before each Gaussian blur varying its radius with other effects before it in its run, which it flattens anyway, unless it takes its results as maps.
 /// One reads its input once per level, and browsers redo a filter's input for each read, so a fresh source keeps chained ones from multiplying the work.
 fn svg_runs(effects: &Effects) -> Vec<(DAffine2, Range<usize>)> {
 	let operations: Vec<EffectOperation> = effects.operations().collect();
@@ -876,7 +1143,8 @@ fn svg_runs(effects: &Effects) -> Vec<(DAffine2, Range<usize>)> {
 		for index in rows.start + 1..rows.end {
 			let gaussian = matches!(operations[index], EffectOperation::Blur { box_blur: false, .. });
 			let masked_radius_blur = gaussian && operations[index].varies_blur_radius() && !operations[index].changes_nothing();
-			if masked_radius_blur && operations[start..index].iter().any(|operation| !operation.changes_nothing()) {
+			let reads_input = !masked_radius_blur_takes_maps(&operations[start..index]);
+			if masked_radius_blur && reads_input && operations[start..index].iter().any(|operation| !operation.changes_nothing()) {
 				runs.push((stamped_transform, start..index));
 				start = index;
 			}
@@ -884,6 +1152,29 @@ fn svg_runs(effects: &Effects) -> Vec<(DAffine2, Range<usize>)> {
 		runs.push((stamped_transform, start..rows.end));
 	}
 	runs
+}
+
+/// Whether SVG takes the results of a Gaussian blur varying its radius after the `rows_before` it in its run as the GPU's maps, as it takes a box's.
+/// After a Blend If fading the content by its own colors, the blur has the full-strength content and the faded one to blur, and a filter starting afresh before it takes only one.
+fn masked_radius_blur_takes_maps(rows_before: &[EffectOperation]) -> bool {
+	fades_content(rows_before)
+}
+
+/// The `layers` the GPU plans for its last run of effects, narrowed to the last split of that run (see [`svg_runs`]) starting `split_start` rows in, numbering the pieces within it.
+/// The splits before it are flattened, so their rows draw no pieces but what lies beneath, which the last split copies for them.
+fn layers_of_last_split(mut layers: EffectLayers, split_start: usize) -> EffectLayers {
+	for layer in &mut layers.layers {
+		layer.parts.retain(|part| !matches!(part, LayerPart::Piece(piece) if piece.capture.index < split_start));
+		for part in &mut layer.parts {
+			if let LayerPart::Piece(piece) = part {
+				piece.capture.index -= split_start;
+			}
+		}
+	}
+
+	layers.flattened = layers.flattened.saturating_sub(split_start);
+	layers.trailing_masks = layers.trailing_masks.start.saturating_sub(split_start)..layers.trailing_masks.end.saturating_sub(split_start);
+	layers
 }
 
 /// Whether SVG draws the effect past the content without the GPU's maps, which only the blurs and Minimum (growing the coverage) do.
@@ -898,65 +1189,142 @@ fn svg_draws_past_content(operation: &EffectOperation) -> bool {
 	)
 }
 
+/// Whether any item nested anywhere inside `graphic` reads what lies beneath it, by its effects (like a background blur) or by its blend mode. O(items inside).
+fn nested_effects_read_backdrop(graphic: &Graphic) -> bool {
+	fn item_reads<T>(item: &Item<T>) -> bool {
+		let fill = item.attribute_cloned_or::<f64>(ATTR_OPACITY_FILL, 1.) as f32;
+		item.attribute::<Effects>(ATTR_EFFECTS).is_some_and(effects_read_backdrop) || item.attribute_cloned_or_default::<BlendMode>(ATTR_BLEND_MODE).layer_reads_backdrop(fill)
+	}
+	fn list_reads<T>(list: &List<T>, nested: impl Fn(&T) -> bool) -> bool {
+		(0..list.len()).any(|index| {
+			let fill = list.attribute_cloned_or::<f64>(ATTR_OPACITY_FILL, index, 1.) as f32;
+			let blend_mode = list.attribute_cloned_or_default::<BlendMode>(ATTR_BLEND_MODE, index);
+			let reads = list.attribute::<Effects>(ATTR_EFFECTS, index).is_some_and(effects_read_backdrop) || blend_mode.layer_reads_backdrop(fill);
+			reads || list.element(index).is_some_and(&nested)
+		})
+	}
+
+	match graphic {
+		Graphic::None(_) | Graphic::NoneList(_) | Graphic::StrokeList(_) => false,
+		Graphic::Graphic(item) => item_reads(item) || nested_effects_read_backdrop(item.element()),
+		Graphic::Vector(item) => item_reads(item),
+		Graphic::RasterCPU(item) => item_reads(item),
+		Graphic::RasterGPU(item) => item_reads(item),
+		Graphic::Color(item) => item_reads(item),
+		Graphic::Gradient(item) => item_reads(item),
+		Graphic::Generator(item) => item_reads(item),
+		Graphic::Text(item) => item_reads(item),
+		Graphic::GraphicList(list) => list_reads(list, nested_effects_read_backdrop),
+		Graphic::VectorList(list) => list_reads(list, |_| false),
+		Graphic::RasterCPUList(list) => list_reads(list, |_| false),
+		Graphic::RasterGPUList(list) => list_reads(list, |_| false),
+		Graphic::ColorList(list) => list_reads(list, |_| false),
+		Graphic::GradientList(list) => list_reads(list, |_| false),
+		Graphic::GeneratorList(list) => list_reads(list, |_| false),
+		Graphic::TextList(list) => list_reads(list, |_| false),
+	}
+}
+
 /// Wraps an item's SVG `content` in its effects' groups, if it has effects SVG carries out: one for each layer the last run draws, applying the layer's filter, the item's opacity, and the layer's blend mode.
-/// The layers are siblings so each blends onto what lies beneath the item, with the content (inside the groups of the runs before the last) in its own layer's group and referenced by the others.
-/// With `repeats_content`, each layer holds the markup again instead, since the canvases that stand in for images in the viewport are left out of a `<use>` copy.
+/// The layers are siblings so each blends onto what lies beneath the item, with the content (inside the groups of the runs before the last) drawn once in its own layer's group and referenced by the others,
+/// or copied into them where it holds canvases standing in for images in the viewport, which a `<use>` copy leaves out.
 /// The leading masks wrap the content's markup itself, so every layer takes the masked content, and the trailing masks apply to each layer after its filter.
-fn render_svg_through_filters(render: &mut SvgRender, effects: Option<SvgEffects>, opacity: f32, repeats_content: bool, mut content: impl FnMut(&mut SvgRender)) {
+/// What lies beneath, cut to the masked content, takes the other masks too, any fading the finished layer with the content.
+fn render_svg_through_filters(render: &mut SvgRender, effects: Option<SvgEffects>, opacity: f32, content: impl FnOnce(&mut SvgRender)) {
 	let Some(SvgEffects {
 		inner,
 		layers,
 		spaces,
+		content_id,
+		draws_to_canvases,
 		leading_mask,
 		trailing_mask,
+		layer_fade_mask,
+		reads_backdrop,
+		backdrop,
+		backdrop_cut_depth,
+		backdrop_masks,
+		blend_if_mask,
+		layer_blend,
+		content_blends,
 	}) = effects
 	else {
 		return content(render);
 	};
-	let mut masked_content = |render: &mut SvgRender| match &leading_mask {
-		Some(mask) => render.parent_tag("g", |attributes| attributes.push("mask", mask.clone()), &mut content),
-		None => content(render),
-	};
 
-	// Each layer transforms from the last run's effect space into the user space, and the content within draws through the groups of the runs before it
+	// The other layers each stand in for their copy until the content's markup shows which kind it can be
+	let stand_in = content_id.as_ref().map(|id| format!("<!--{id}-->"));
+	let layers_start = render.svg.len();
+
+	// Each layer transforms from the last run's effect space into the user space
 	let transform = spaces.as_ref().and_then(|spaces| spaces.last()).copied().unwrap_or_default();
 	let matrix = format_transform_matrix(transform);
-	let mut content_through_runs = |render: &mut SvgRender| render_svg_filter_groups(render, &inner, spaces.as_deref(), &mut masked_content);
 
-	let content_id = (layers.len() > 1 && !repeats_content).then(|| format!("effects-content-{}", generate_uuid()));
-	let mut emitted = false;
-	for layer in layers {
+	// The content's markup through the runs before the last for the other layers to copy, and through the GPU's earlier runs to cut what lies beneath
+	let keeps_markup = stand_in.is_some() || backdrop.is_some();
+	let (mut content_markup, mut cut_markup): (Option<String>, Option<String>) = (None, None);
+	let mut content = Some(content);
+	let mut draw_content = |render: &mut SvgRender| {
+		let Some(content) = content.take() else { return };
+		let mut content = Some(content);
+		let group = render.open_groups.groups.len() - 1;
+		let cut_depth = backdrop.is_some().then_some(backdrop_cut_depth);
+		cut_markup = render_svg_filter_groups(render, &inner, spaces.as_deref(), cut_depth, &mut |render| {
+			let Some(content) = content.take() else { return };
+			match &leading_mask {
+				Some(mask) => render.parent_tag("g", |attributes| attributes.push("mask", mask.clone()), content),
+				None => content(render),
+			}
+		});
+		if keeps_markup {
+			let start = render.open_groups.groups[group].content_start;
+			content_markup = Some(render.svg[start..].iter().map(SvgSegment::as_str).collect());
+		}
+	};
+
+	let mut draw_layer = |render: &mut SvgRender, layer: &SvgLayer, compositing: bool| {
+		// The group fading the content's finished layer with what lies beneath takes the layer's transform and trailing mask
+		let in_faded_layer = !compositing && layer.holds_content && layer_fade_mask.is_some();
+		let layer_transform = if in_faded_layer { DAffine2::IDENTITY } else { transform };
+
 		render.parent_tag(
 			"g",
 			|attributes| {
-				if !matrix.is_empty() {
+				// A mode `mix-blend-mode` lacks, without what lies beneath to blend onto, draws normally
+				let blends = compositing && layer.blend_mode != BlendMode::default() && !layer.blend_mode.reads_backdrop();
+				let fades = compositing && opacity < 1.;
+				if !matrix.is_empty() && !in_faded_layer {
 					attributes.push(ATTR_TRANSFORM, matrix.clone());
 				}
 				if let Some(filter) = layer.filters.last() {
 					attributes.push("filter", filter.clone());
 				}
-				if let Some(mask) = &trailing_mask {
+				let trailing_mask = trailing_mask.as_ref().filter(|_| !in_faded_layer);
+				if let Some(mask) = trailing_mask {
 					attributes.push("mask", mask.clone());
 				}
-				if opacity < 1. {
+				// With nothing else to isolate it, the content still blends within its own group, as the GPU renders it offscreen
+				if reads_backdrop && layer.holds_content && layer.filters.is_empty() && trailing_mask.is_none() && !fades && !blends {
+					attributes.push("style", "isolation: isolate");
+				}
+				if fades {
 					attributes.push("opacity", opacity.to_string());
 				}
-				if layer.blend_mode != BlendMode::default() {
+				if blends {
 					attributes.push("style", layer.blend_mode.render());
+				}
+				if let Some(mask) = blend_if_mask.as_ref().filter(|_| compositing) {
+					attributes.push_backdrop("mask", mask);
 				}
 			},
 			|render| {
 				let outside_transform = render.transform;
-				render.transform = outside_transform * transform;
+				render.transform = outside_transform * layer_transform;
 				let earlier_filters = &layer.filters[..layer.filters.len().saturating_sub(1)];
-				render_svg_nested_filters(render, earlier_filters, &mut |render| match (&content_id, layer.holds_content) {
-					(Some(id), true) => render.parent_tag("g", |attributes| attributes.push("id", id.clone()), &mut content_through_runs),
-					(Some(id), false) => render.leaf_tag("use", |attributes| attributes.push("href", format!("#{id}"))),
-					(None, _) if repeats_content || !emitted => {
-						emitted = true;
-						content_through_runs(render);
-					}
-					(None, _) => {}
+				render_svg_nested_filters(render, earlier_filters, &mut |render| match (&content_id, &stand_in, layer.holds_content) {
+					(Some(id), _, true) => render.parent_tag("g", |attributes| attributes.push("id", id.clone()), &mut draw_content),
+					(_, Some(stand_in), false) => render.leaf_node(stand_in.clone()),
+					_ => draw_content(render),
 				});
 
 				// Browsers cull and cut a filtered group by its children's geometry, so an unpainted rectangle spans the filter's region
@@ -972,17 +1340,128 @@ fn render_svg_through_filters(render: &mut SvgRender, effects: Option<SvgEffects
 				render.transform = outside_transform;
 			},
 		);
+	};
+
+	for layer in &layers {
+		// What lies beneath, filtered, goes beneath the content's filtered group in a group taking the layer's opacity and blend mode.
+		// So does a transformed layer beside Blend If's mask, which measures in the user space of the group taking it, and a layer blending onto what lies beneath.
+		let backdrop = backdrop.as_ref().filter(|_| layer.holds_content);
+
+		// The content's layer blends by its blend, and a piece's layer in a mode `mix-blend-mode` lacks by its own mode at full strength, onto the same copy
+		let piece_blend = layer_blend
+			.as_ref()
+			.filter(|_| !layer.holds_content && layer.blend_mode.reads_backdrop())
+			.map(|blend| blend.with_mode(layer.blend_mode));
+		let layer_blend = match layer.holds_content {
+			true => layer_blend.as_ref().filter(|_| content_blends),
+			false => piece_blend.as_ref(),
+		};
+		if backdrop.is_none() && layer_blend.is_none() && (blend_if_mask.is_none() || matrix.is_empty()) {
+			draw_layer(render, layer, true);
+			continue;
+		}
+
+		let draw_contents = |render: &mut SvgRender| {
+			// Its markup lies in the last run's effect space, like the layer's content
+			if let Some(backdrop) = backdrop {
+				let masked = (backdrop_masks.iter()).fold(backdrop.markup.clone(), |markup, mask| format!(r#"<g mask="{mask}">{markup}</g>"#));
+				if let Some(mask) = &layer_fade_mask {
+					return render.parent_tag(
+						"g",
+						|attributes| {
+							if !matrix.is_empty() {
+								attributes.push(ATTR_TRANSFORM, matrix.clone());
+							}
+							attributes.push("mask", mask.clone());
+						},
+						|render| {
+							let outside_transform = render.transform;
+							render.transform = outside_transform * transform;
+							render.leaf_node(SvgSegment::Backdrop(masked));
+							draw_layer(render, layer, false);
+							render.transform = outside_transform;
+						},
+					);
+				}
+				let markup = if matrix.is_empty() { masked } else { format!(r#"<g transform="{matrix}">{masked}</g>"#) };
+				render.leaf_node(SvgSegment::Backdrop(markup));
+			}
+			draw_layer(render, layer, false);
+		};
+
+		// Blend If's mask fades the layer once it's blended
+		match (layer_blend, &blend_if_mask) {
+			(Some(layer_blend), None) => svg_layer_blend::draw_blended_layer(render, layer_blend, opacity, draw_contents),
+			(Some(layer_blend), Some(mask)) => render.parent_tag(
+				"g",
+				|attributes| attributes.push_backdrop("mask", mask),
+				|render| svg_layer_blend::draw_blended_layer(render, layer_blend, opacity, draw_contents),
+			),
+			(None, _) => render.parent_tag(
+				"g",
+				|attributes| {
+					if opacity < 1. {
+						attributes.push("opacity", opacity.to_string());
+					}
+					if layer.blend_mode != BlendMode::default() && !layer.blend_mode.reads_backdrop() {
+						attributes.push("style", layer.blend_mode.render());
+					}
+					if let Some(mask) = &blend_if_mask {
+						attributes.push_backdrop("mask", mask);
+					}
+				},
+				draw_contents,
+			),
+		}
+	}
+
+	let Some(markup) = content_markup else { return };
+	let draws_canvases = markup.contains("data-canvas-placeholder") || (draws_to_canvases && deferred_image::holds_image_markers(&markup));
+	if let (Some(id), Some(stand_in)) = (&content_id, &stand_in) {
+		let copy = if draws_canvases { markup.clone() } else { format!(r##"<use href="#{id}" />"##) };
+
+		// Content drawn inside may have wrapped what lies beneath it at outer levels, which only moves the stand-ins later
+		for segment in render.svg[layers_start..].iter_mut().filter(|segment| segment.as_str() == stand_in) {
+			*segment = copy.clone().into();
+		}
+	}
+
+	if let Some(backdrop) = backdrop {
+		let markup = match draws_canvases {
+			true => {
+				let [min, max] = backdrop.content_bounds;
+				let rect = format!(r#"<rect x="{}" y="{}" width="{}" height="{}" />"#, min.x, min.y, max.x - min.x, max.y - min.y);
+				match &leading_mask {
+					Some(mask) => format!(r#"<g mask="{mask}">{rect}</g>"#),
+					None => rect,
+				}
+			}
+			false => cut_markup.unwrap_or(markup),
+		};
+		write!(render.svg_defs, "{}{markup}</mask>", backdrop.mask_tag).unwrap();
 	}
 }
 
 /// Wraps `content` in the group of the last of the `filters` (innermost first, and none for a run SVG's own masks carry out), around the groups of those before it,
 /// each transforming into its run's effect space in `spaces`. Inside the innermost group, the content returns to the user space it's drawn in.
-fn render_svg_filter_groups(render: &mut SvgRender, filters: &[Vec<String>], spaces: Option<&[DAffine2]>, content: &mut dyn FnMut(&mut SvgRender)) {
+/// Returns the markup within the groups of the first `captured_depth` filters, if asked for, which lies in the effect space of the run after them.
+fn render_svg_filter_groups(render: &mut SvgRender, filters: &[Vec<String>], spaces: Option<&[DAffine2]>, captured_depth: Option<usize>, content: &mut dyn FnMut(&mut SvgRender)) -> Option<String> {
+	// The markup drawn at this depth is all that the group open around it holds
+	let group = render.open_groups.groups.len().saturating_sub(1);
+	let captured = |render: &SvgRender| -> Option<String> {
+		if captured_depth != Some(filters.len()) {
+			return None;
+		}
+		let start = render.open_groups.groups.get(group)?.content_start;
+		Some(render.svg[start..].iter().map(SvgSegment::as_str).collect())
+	};
+
 	let Some((filter, inner_filters)) = filters.split_last() else {
-		return match spaces.and_then(|spaces| spaces.first()) {
+		match spaces.and_then(|spaces| spaces.first()) {
 			Some(innermost_space) => render_svg_transformed(render, innermost_space.inverse(), content),
 			None => content(render),
-		};
+		}
+		return captured(render);
 	};
 
 	// The group transforms from its run's effect space into the space of the run outside it
@@ -992,6 +1471,7 @@ fn render_svg_filter_groups(render: &mut SvgRender, filters: &[Vec<String>], spa
 		None => spaces[index],
 	});
 
+	let mut inner_captured = None;
 	render.parent_tag(
 		"g",
 		|attributes| {
@@ -1007,10 +1487,13 @@ fn render_svg_filter_groups(render: &mut SvgRender, filters: &[Vec<String>], spa
 			let outside_transform = render.transform;
 			render.transform = outside_transform * transform.unwrap_or_default();
 			let earlier_filters = &filter[..filter.len().saturating_sub(1)];
-			render_svg_nested_filters(render, earlier_filters, &mut |render| render_svg_filter_groups(render, inner_filters, spaces, content));
+			render_svg_nested_filters(render, earlier_filters, &mut |render| {
+				inner_captured = render_svg_filter_groups(render, inner_filters, spaces, captured_depth, content);
+			});
 			render.transform = outside_transform;
 		},
 	);
+	captured(render).or(inner_captured)
 }
 
 /// Wraps `content` in a group for each of the `filters` (innermost first), so each carries out its filter on the result of those inside it.
@@ -1063,57 +1546,168 @@ struct DeferredMarkup {
 	id: u64,
 	/// The content's extent with how far its effects reach past it, in the user space the markup is drawn in.
 	bounds: [DVec2; 2],
+	/// The reference for the mask fading the image by Blend If's ranges of what lies beneath, if any.
+	mask: Option<String>,
+	/// What the image blends onto by a mode `mix-blend-mode` lacks, if anything lies beneath it, with where its markup starts among the render's segments.
+	layer_blend: Option<(SvgLayerBlend, usize)>,
+	/// The item's opacity, which the image takes, or else the blend.
+	opacity: f32,
+}
+
+impl SvgRender {
+	/// Whether images the GPU renders can replace the markup drawn now, unlike in masks and paints, nested markup no image can replace, or in deferred content, whose image holds it already.
+	pub(crate) fn images_replace_markup(&self, render_params: &RenderParams) -> bool {
+		!self.drawing_deferred_markup && !render_params.for_mask && !render_params.inside_pattern && !render_params.thumbnail
+	}
+}
+
+/// The render parameters for content blending onto what's drawn beneath it by a mode CSS lacks, which in the viewport embed its images rather than draw them through canvases,
+/// since the masks blending it read their pixels.
+fn embedding_images_to_blend<'a>(render: &SvgRender, render_params: &'a RenderParams, compositing: &ItemCompositing) -> Cow<'a, RenderParams> {
+	let blends = || compositing.layered && compositing.effects.is_some() && (compositing.layer_reads_backdrop() || compositing.pieces_read_backdrop());
+	match render_params.to_canvas() && blends() && render.draws_beneath() {
+		true => Cow::Owned(RenderParams {
+			embeds_images: true,
+			..render_params.clone()
+		}),
+		false => Cow::Borrowed(render_params),
+	}
 }
 
 /// Opens markup standing in for an image the GPU renders of an item, if SVG filters can't carry out all its effects, which [`finish_deferred_markup`] then closes.
 /// `bounds` gives the content's extent in the current user space, and `overhang` how far it already paints past its frame there, as a group's nested effects do.
-fn start_deferred_markup(render: &mut SvgRender, render_params: &RenderParams, compositing: &ItemCompositing, bounds: impl FnOnce() -> RenderBoundingBox, overhang: f64) -> Option<DeferredMarkup> {
-	// Masks and paints are nested markup no image can replace, and content inside deferred content is in its image already.
+/// Endless content, like a color or gradient filling everything, is given its extent but isn't `bounded`.
+/// Returns the compositing the markup then draws in, which leaves out what a blend around it carries out.
+fn start_deferred_markup<'a>(
+	render: &mut SvgRender,
+	render_params: &RenderParams,
+	compositing: &ItemCompositing<'a>,
+	bounds: impl FnOnce() -> RenderBoundingBox,
+	bounded: bool,
+	overhang: f64,
+) -> (Option<DeferredMarkup>, ItemCompositing<'a>) {
 	// TODO: Paints (patterns) whose effects need the GPU's maps then draw wrongly or not at all, unlike Vello. Embed a GPU render of such a paint,
 	// filled in by `svg_readback.rs` like its images, maps, and planned generators (see the values and renders plan's boundary work).
-	let replaceable = !render.drawing_deferred_markup && !render_params.for_mask && !render_params.inside_pattern && !render_params.thumbnail;
-	if !replaceable || compositing.svg_expresses_effects() || !render.transform.matrix2.determinant().is_normal() {
-		return None;
+	if !render.images_replace_markup(render_params) || compositing.svg_expresses_effects() || !render.transform.matrix2.determinant().is_normal() {
+		return (None, *compositing);
 	}
-	let RenderBoundingBox::Rectangle([min, max]) = bounds() else { return None };
+	let RenderBoundingBox::Rectangle([min, max]) = bounds() else { return (None, *compositing) };
 
 	// The image covers how far the effects reach past the content, measured in this user space, where effects relative to its extent take its size
 	let reach = compositing.reach_around([min, max], overhang);
+	let reached = [min - reach, max + reach];
+
+	// The image, rendered on its own, reads nothing beneath it, so a mask applies Blend If's ranges of what lies beneath to it, copied before the image's markup begins
+	let underlying = compositing.underlying_ranges_read(bounded);
+	let mask = (!underlying.is_empty())
+		.then(|| svg_blend_if::underlying_mask(render, &underlying, reached, DVec2::ZERO, render_params))
+		.flatten();
+
+	// A mode `mix-blend-mode` lacks blends the image as it blends markup, onto a copy of what lies beneath taken before the image's markup begins.
+	// Pieces of effects in layers of their own keep their modes only within the image, which then blends whole at full strength, its content faded by the fill.
+	let (blend_mode, fill) = (compositing.blend_mode, compositing.effects.map_or(1., |(_, fill)| fill));
+	let moves_by_fill = blend_mode.fill_moves_layer_toward_neutral() && !compositing.layers().is_some_and(|layers| layers.layers.len() > 1);
+	let layer_blend = (compositing.layered && bounded && compositing.layer_reads_backdrop())
+		.then(|| {
+			let pixel = spans_along_axes(render.transform.matrix2.inverse());
+			let blend_fill = if moves_by_fill { fill } else { 1. };
+			let blend = SvgLayerBlend::new(render, render_params, blend_mode, [reached[0] - pixel, reached[1] + pixel], blend_fill as f64);
+			(blend, render.svg.len())
+		})
+		.filter(|(blend, _)| blend.blends());
+
+	// The blend fades the markup standing in for the image, and moves it by the fill if it does that
+	let within = match &layer_blend {
+		Some((blend, _)) => ItemCompositing {
+			opacity: 1.,
+			effects: compositing.effects.map(|(effects, fill)| (effects, if blend.moves_by_fill() { 1. } else { fill })),
+			..*compositing
+		},
+		None => *compositing,
+	};
 
 	let id = generate_uuid();
 	render.leaf_node(deferred_image::image_markers(id).0);
 	render.drawing_deferred_markup = true;
 
-	Some(DeferredMarkup {
+	let markup = DeferredMarkup {
 		id,
-		bounds: [min - reach, max + reach],
-	})
+		bounds: reached,
+		mask,
+		layer_blend,
+		opacity: compositing.opacity,
+	};
+	(Some(markup), within)
 }
 
 /// Closes the markup [`start_deferred_markup`] opened, if it did, recording the item `content` makes without its opacity and blend mode for the GPU to render.
-fn finish_deferred_markup(
-	render: &mut SvgRender,
-	markup: Option<DeferredMarkup>,
-	render_params: &RenderParams,
-	compositing: &ItemCompositing,
-	blend_mode: BlendMode,
-	content: impl FnOnce() -> Graphic,
-) {
-	let Some(DeferredMarkup { id, bounds }) = markup else { return };
+fn finish_deferred_markup(render: &mut SvgRender, markup: Option<DeferredMarkup>, render_params: &RenderParams, blend_mode: BlendMode, content: impl FnOnce() -> Graphic) {
+	let Some(DeferredMarkup {
+		id,
+		bounds,
+		mask,
+		layer_blend,
+		opacity,
+	}) = markup
+	else {
+		return;
+	};
 
 	render.drawing_deferred_markup = false;
 	render.leaf_node(deferred_image::image_markers(id).1);
 
+	// The image blending onto what lies beneath takes the blend's groups around it, and Blend If's mask around those, embedded so the masks within read its pixels
+	let mut content = content();
+	let (opacity, blend_mode, mask, render_params) = match layer_blend {
+		Some((blend, start)) if svg_layer_blend::wrap_blended_layer(render, &blend, opacity, start) => {
+			if let Some(mask) = &mask {
+				render.svg.insert(start, SvgSegment::Slice(">"));
+				render.svg.insert(start, SvgSegment::Backdrop(format!(r#" mask="{mask}""#)));
+				render.svg.insert(start, SvgSegment::Slice("<g"));
+				render.svg.push(SvgSegment::Slice("</g>"));
+			}
+
+			// A fill moving the content toward neutral leaves the image at full strength, for the blend to move it
+			if blend.moves_by_fill() {
+				without_fill(&mut content);
+			}
+
+			let render_params = RenderParams {
+				embeds_images: true,
+				..render_params.clone()
+			};
+			(1., BlendMode::Normal, None, render_params)
+		}
+		_ if blend_mode.reads_backdrop() => (opacity, BlendMode::Normal, mask, render_params.clone()),
+		_ => (opacity, blend_mode, mask, render_params.clone()),
+	};
+
 	render.deferred_images.push(DeferredImage {
 		id,
-		content: content(),
-		render_params: render_params.clone(),
+		content: DeferredContent::Item(content),
+		render_params,
 		user_to_document: render.transform,
 		bounds,
 		margin: render.ancestors_reach,
-		opacity: compositing.opacity,
+		opacity,
 		blend_mode,
+		mask,
 	});
+}
+
+/// Removes the fill from the item `graphic` holds, if it's one item.
+fn without_fill(graphic: &mut Graphic) {
+	match graphic {
+		Graphic::Graphic(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::Vector(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::RasterCPU(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::RasterGPU(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::Color(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::Gradient(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::Generator(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		Graphic::Text(item) => _ = item.remove_attribute::<f64>(ATTR_OPACITY_FILL),
+		_ => {}
+	}
 }
 
 /// Whether SVG filter primitives can carry out the effect operation, rather than leaving it undone.
@@ -1230,18 +1824,18 @@ impl SvgFilterPrimitives {
 		let doubled = |primitives: &mut Self| transfer(primitives, &source, r#"type="linear" slope="2""#);
 		let doubled_less_one = |primitives: &mut Self| transfer(primitives, &source, r#"type="linear" slope="2" intercept="-1""#);
 
-		// Whichever of the backdrop or source has the lower mean channel, or the higher if `lighter`
-		let pick_by_mean = |primitives: &mut Self, lighter: bool| {
-			let mean = |primitives: &mut Self, input: &str| {
+		// Whichever of the backdrop or source has the lower luma, or the higher if `lighter`
+		let pick_by_luma = |primitives: &mut Self, lighter: bool| {
+			let luma = |primitives: &mut Self, input: &str| {
 				primitives.push(
 					"feColorMatrix",
-					&format!(r#"in="{input}" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.3333 0.3333 0.3334 0 0" {space}"#),
+					&format!(r#"in="{input}" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.3 0.59 0.11 0 0" {space}"#),
 					"",
 				)
 			};
-			let (backdrop_mean, source_mean) = (mean(primitives, &backdrop), mean(primitives, &source));
+			let (backdrop_luma, source_luma) = (luma(primitives, &backdrop), luma(primitives, &source));
 			// Half the difference past a middle, in alpha, which a step turns into where the backdrop wins
-			let difference = arithmetic(primitives, &backdrop_mean, &source_mean, [0., 0.5, -0.5, 0.5]);
+			let difference = arithmetic(primitives, &backdrop_luma, &source_luma, [0., 0.5, -0.5, 0.5]);
 			let steps = if lighter { "0 1" } else { "1 0" };
 			let backdrop_wins = primitives.push(
 				"feComponentTransfer",
@@ -1268,11 +1862,8 @@ impl SvgFilterPrimitives {
 				let darkened = blend(self, &doubled, &backdrop, "darken");
 				blend(self, &doubled_less_one, &darkened, "lighten")
 			}
-			// Linear Light thresholded at a half, which a third of the backdrop plus two thirds of the source reaches at the same point
-			BlendMode::HardMix => {
-				let mean = arithmetic(self, &source, &backdrop, [0., 2. / 3., 1. / 3., 0.]);
-				transfer(self, &mean, r#"type="discrete" tableValues="0 1""#)
-			}
+			// A ramp a 256th wide around where the channels sum to 1
+			BlendMode::HardMix => arithmetic(self, &source, &backdrop, [0., 255., 256., -255.]),
 			// Color Burn by twice the source where it's dark, and Color Dodge by twice it less one where it's light
 			BlendMode::VividLight => {
 				let (doubled, doubled_less_one) = (doubled(self), doubled_less_one(self));
@@ -1284,8 +1875,8 @@ impl SvgFilterPrimitives {
 				let dodged = arithmetic(self, &dodged, &light, [1., 0., 0., 0.]);
 				arithmetic(self, &burned, &dodged, [0., 1., 1., 0.])
 			}
-			BlendMode::DarkerColor => pick_by_mean(self, false),
-			BlendMode::LighterColor => pick_by_mean(self, true),
+			BlendMode::DarkerColor => pick_by_luma(self, false),
+			BlendMode::LighterColor => pick_by_luma(self, true),
 			// Dividing by the paint is Color Dodge by its inverse, which keeps black backdrops black just as Divide does
 			Divide => {
 				let inverted = transfer(self, &source, r#"type="table" tableValues="1 0""#);
@@ -1619,8 +2210,22 @@ fn write_svg_effects_filter_on_lattice(
 	let last_operation = operations.iter().rposition(|operation| !operation.changes_nothing());
 	// Shadows beneath the content reach its alpha only through a later pixel filter (see `is_pixel_filter`)
 	let flattened_shown = |index: usize, within: bool| shows_content || (cuts_within && !within && last_pixel_filter.is_some_and(|last| index < last));
+	let blend_ifs: Vec<Vec<BlendIfRanges>> = (0..operations.len()).map(|index| blend_ifs_acting_before(&operations, index).into_iter().copied().collect()).collect();
+	let takes_maps: Vec<bool> = (0..operations.len()).map(|index| masked_radius_blur_takes_maps(&operations[..index])).collect();
 
-	for (index, operation) in operations.into_iter().enumerate().filter(|(_, operation)| !operation.changes_nothing()) {
+	for (index, operation) in operations.into_iter().enumerate() {
+		// Blend If fades the content by its own colors like a fill varying across it, which only the content's own layer shows
+		for ranges in blend_ifs[index].iter().filter(|_| shows_content) {
+			let mut push = |tag: &str, attributes: &str, children: &str| primitives.push(tag, attributes, children);
+			if let Some(weight) = svg_blend_if::weight(&mut push, &full, &ranges.content) {
+				let image = filled.take().unwrap_or_else(|| full.clone());
+				filled = Some(primitives.push("feComposite", &format!(r#"in="{image}" in2="{weight}" operator="in""#), ""));
+			}
+		}
+
+		if operation.changes_nothing() {
+			continue;
+		}
 		let paint_markup = svg_drawn_paint(&operation).and_then(|_| paints.next());
 		// A trailing mask that SVG's own mask carries out still fades the opacity here
 		let (carried_out, fades_layers) = (filtered.contains(&index), layers.trailing_masks.contains(&index));
@@ -1664,13 +2269,17 @@ fn write_svg_effects_filter_on_lattice(
 				}
 				primitives.merge_beneath(&mut full, &mut filled, beneath.take());
 
-				// No SVG primitive sizes a box by each pixel, so the results come from the GPU as maps, leaving the content unblurred until they resolve
-				if box_blur {
+				// No SVG primitive sizes a box by each pixel, and a Gaussian after a Blend If can't start a fresh filter (see `masked_radius_blur_takes_maps`),
+				// so the results come from the GPU as maps, leaving the content unblurred until they resolve
+				if box_blur || takes_maps[index] {
+					// A box's results are its planes 0 and 1, and a Gaussian's 1 and 2, past its radius mask's luminance
+					let (full_plane, filled_plane) = if box_blur { (0, 1) } else { (1, 2) };
+
 					// The full-strength content takes a map only where it shows unfaded or a later effect reads it
 					let full_is_read = filled.is_none() || last_operation.is_some_and(|last| index < last);
-					filled = filled.map(|filled| primitives.map_standing_in(map_capture(1), "feOffset", &format!(r#"in="{filled}""#)));
+					filled = filled.map(|filled| primitives.map_standing_in(map_capture(filled_plane), "feOffset", &format!(r#"in="{filled}""#)));
 					if full_is_read {
-						full = primitives.map_standing_in(map_capture(0), "feOffset", &format!(r#"in="{full}""#));
+						full = primitives.map_standing_in(map_capture(full_plane), "feOffset", &format!(r#"in="{full}""#));
 					}
 					continue;
 				}
@@ -1829,6 +2438,8 @@ fn write_svg_effects_filter_on_lattice(
 				full = faded(&full);
 				continue;
 			}
+			// What lies beneath is copied outside the filter, which can't read it, and Blend If fades the content where it acts
+			EffectOperation::BackgroundBlur { .. } | EffectOperation::BlendIf(_) => continue,
 			EffectOperation::Adjustment(ref adjustment) => {
 				if !(shows_content || cuts_within) {
 					continue;
@@ -1844,7 +2455,7 @@ fn write_svg_effects_filter_on_lattice(
 			| EffectOperation::MinimumMaximum { .. }
 			| EffectOperation::Sharpen { .. }
 			| EffectOperation::HighPass { .. }
-			| EffectOperation::AddNoise { .. }
+			| EffectOperation::Speckle { .. }
 			| EffectOperation::Dissolve { .. } => {
 				if !(shows_content || cuts_within) {
 					continue;
@@ -1949,6 +2560,7 @@ fn write_svg_effects_filter_on_lattice(
 				primitives.push("feComposite", &format!(r#"in="{tinted}" in2="{share}" operator="in""#), "")
 			}
 			(PiecePlace::Beneath, _) | (PiecePlace::IntoContent { .. }, None) => tinted.clone(),
+			(PiecePlace::Backdrop, _) => continue,
 		};
 		stack = Some(match stack {
 			Some(stack) => primitives.composite_beneath(&upper, &stack),
@@ -2001,24 +2613,22 @@ fn rect_bounds(rect: kurbo::Rect) -> RenderBoundingBox {
 	RenderBoundingBox::Rectangle([DVec2::new(rect.x0, rect.y0), DVec2::new(rect.x1, rect.y1)])
 }
 
-/// The color one paint item contributes, with the adjustments among its effects carried out and faded by its opacity attributes.
+/// The color one paint item contributes, with its effects carried out (see [`color_after_effects`]) and faded by its opacity attributes.
 pub(crate) fn faded_paint_color(item: ItemRef<'_, Color>, for_mask: bool) -> Option<Color> {
 	let mut color = *item.element()?;
 	if let Some(effects) = item.attribute::<Effects>(ATTR_EFFECTS) {
-		color = adjusted_color(color, &adjustments(effects));
+		color = color_after_effects(color, effects);
 	}
 
 	Some(color.with_alpha(color.a() * item.paint_opacity(for_mask)))
 }
 
-/// The ramp one gradient paint item contributes, with the adjustments among its effects carried out along it, and the settings to read it with.
+/// The ramp one gradient paint item contributes, with its effects carried out along it (see [`gradient_after_effects`]), and the settings to read it with.
 pub(crate) fn painted_gradient(item: ItemRef<'_, Gradient>) -> Option<(Cow<'_, Gradient>, GradientSettings)> {
 	let gradient = item.element()?;
 	let settings = gradient_settings_from_item(item);
 
-	let adjusted = item
-		.attribute::<Effects>(ATTR_EFFECTS)
-		.and_then(|effects| adjusted_gradient(gradient, settings, &adjustments(effects), 1.));
+	let adjusted = item.attribute::<Effects>(ATTR_EFFECTS).and_then(|effects| gradient_after_effects(gradient, settings, effects));
 	Some(match adjusted {
 		Some((gradient, settings)) => (Cow::Owned(gradient), settings),
 		None => (Cow::Borrowed(gradient), settings),
@@ -2078,7 +2688,7 @@ impl MaskType {
 	}
 }
 
-/// Mutable state used whilst rendering to an SVG
+/// Mutable state used while rendering to an SVG
 pub struct SvgRender {
 	pub svg: Vec<SvgSegment>,
 	pub svg_defs: String,
@@ -2091,9 +2701,11 @@ pub struct SvgRender {
 	/// The content with effects SVG filters can't carry out, for the GPU to render images of in place of the markup standing in for it.
 	pub deferred_images: Vec<DeferredImage>,
 	/// Whether markup standing in for deferred content is being drawn, inside which nothing more is deferred since the content's image covers it.
-	drawing_deferred_markup: bool,
+	pub(crate) drawing_deferred_markup: bool,
 	/// How far the filters of the groups around the content being drawn read past it, in document pixels, which the maps and images inside cover past the view.
 	pub(crate) ancestors_reach: f64,
+	/// The groups open so far, which content reading what lies beneath it copies its backdrop from.
+	pub(crate) open_groups: OpenGroups,
 	indent: usize,
 }
 
@@ -2108,11 +2720,19 @@ impl SvgRender {
 			deferred_images: Vec::new(),
 			drawing_deferred_markup: false,
 			ancestors_reach: 0.,
+			open_groups: OpenGroups::default(),
 			indent: 0,
 		}
 	}
 
 	pub fn indent(&mut self) {
+		// The first markup inside a group is drawn in its content's user space
+		if let Some(group) = self.open_groups.groups.last_mut()
+			&& group.user_to_document.is_none()
+		{
+			group.user_to_document = Some(self.transform);
+		}
+
 		self.svg.push("\n".into());
 		self.svg.push("\t".repeat(self.indent).into());
 	}
@@ -2167,15 +2787,22 @@ impl SvgRender {
 	pub fn parent_tag(&mut self, name: impl Into<SvgSegment>, attributes: impl FnOnce(&mut SvgRenderAttrs), inner: impl FnOnce(&mut Self)) {
 		let name = name.into();
 		self.indent();
+		let tag_start = self.svg.len();
 		self.svg.push("<".into());
 		self.svg.push(name.clone());
 		// Wraps `self` in a newtype (1-tuple) which is then mutated by the `attributes` closure
+		self.open_groups.opening_isolates = false;
+		self.open_groups.opening_clip_path = None;
 		attributes(&mut SvgRenderAttrs(self));
 		self.svg.push(">".into());
 		let length = self.svg.len();
+		let isolates = std::mem::take(&mut self.open_groups.opening_isolates);
+		let clip_path = self.open_groups.opening_clip_path.take();
+		self.open_groups.groups.push(OpenGroup::new(tag_start, length, isolates, clip_path));
 		self.indent += 1;
 		inner(self);
 		self.indent -= 1;
+		self.open_groups.groups.pop();
 		if self.svg.len() != length {
 			self.indent();
 			self.svg.push("</".into());
@@ -2207,6 +2834,7 @@ impl From<&SvgRenderOutput> for SvgRender {
 			deferred_images: value.deferred_images.clone(),
 			drawing_deferred_markup: false,
 			ancestors_reach: 0.,
+			open_groups: OpenGroups::default(),
 			indent: 0,
 		}
 	}
@@ -2237,7 +2865,7 @@ pub enum RenderOutputType {
 	Vello,
 }
 
-/// Static state used whilst rendering
+/// Static state used while rendering
 #[derive(Default, Clone, CacheHash)]
 pub struct RenderParams {
 	pub render_mode: RenderMode,
@@ -2812,6 +3440,26 @@ fn masker_region(masker: &Graphic, transform: DAffine2) -> Option<[DVec2; 2]> {
 	Some([min - reach, max + reach])
 }
 
+/// The shapes in the document a clipping `base` reducible to a clip path clips by the union of, which `base_to_document` places there, each filled by the nonzero rule.
+/// They're the paths SVG draws of each vector: its contours together, and each face it fills where its segments branch.
+fn clip_base_shapes(base: &Graphic, base_to_document: DAffine2) -> Vec<BezPath> {
+	let mut shapes = Vec::new();
+	let mut add = |item: ItemRef<'_, Vector>| {
+		let placement = Affine::new((base_to_document * item.attribute_cloned_or_default::<DAffine2>(ATTR_TRANSFORM)).to_cols_array());
+		shapes.push(item.contours().iter().flat_map(|contour| (placement * contour).into_iter()).collect());
+		if item.fills_faces() {
+			shapes.extend(item.faces().iter().map(|face| placement * face));
+		}
+	};
+
+	match base {
+		Graphic::Vector(item) => add(ItemRef::Item(item)),
+		Graphic::VectorList(list) => (0..list.len()).for_each(|index| add(ItemRef::ListItem(list, index))),
+		_ => {}
+	}
+	shapes
+}
+
 /// Emits one item of graphic content as SVG, wrapped in a group carrying the item's transform, opacity, and blend mode.
 /// `mask_state` carries the sibling clipping run between a list's items; a lone item has no siblings, so both mask inputs stay inert.
 fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_state: &mut Option<(u64, MaskType)>, render: &mut SvgRender, render_params: &RenderParams) {
@@ -2825,6 +3473,7 @@ fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_st
 		.map(|appearance| render_params.for_child_item(appearance));
 	let render_params = child_render_params.as_ref().unwrap_or(render_params);
 	let compositing = item.compositing(render_params, transform).clipped(mask_state.is_some());
+	let render_params = &embedding_images_to_blend(render, render_params, &compositing);
 
 	let matrix = format_transform_matrix(transform);
 	let mut masked_by = None;
@@ -2839,6 +3488,7 @@ fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_st
 		let mut svg = SvgRender::new();
 		svg.transform = render.transform * base_transform;
 		svg.ancestors_reach = render.ancestors_reach;
+		svg.open_groups.clip = true;
 		base.render_svg(&mut svg, &render_params.for_clipper());
 
 		// The def is resolved in this list's space, so the masker's own transform has to be baked into it
@@ -2850,6 +3500,9 @@ fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_st
 		render.svg_defs.push_str(&svg.svg_defs);
 		render.effect_maps.extend(svg.effect_maps);
 		mask_type.write_to_defs(&mut render.svg_defs, uuid, masker, masker_region(&base, base_transform));
+		if mask_type == MaskType::Clip {
+			render.record_clip_shapes(&format!("url(#mask-{uuid})"), || clip_base_shapes(&base, svg.transform), render_params);
+		}
 
 		*mask_state = Some((uuid, mask_type));
 	} else if let Some((uuid, mask_type)) = *mask_state {
@@ -2905,17 +3558,18 @@ fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_st
 				_ => DVec2::ZERO,
 			};
 
-			let deferred = start_deferred_markup(
+			let (deferred, compositing) = start_deferred_markup(
 				render,
 				render_params,
 				&compositing,
 				|| compositing.bounds_with_frame(effects_bounds(), frame),
+				endless_area.is_none(),
 				nested_reach.max_element(),
 			);
 			let filters = compositing.svg_filters(render, render_params, effects_bounds, |keeps| Graphic::Graphic(Box::new(effects_content(item, element.clone(), keeps))));
 			let filtered = filters.is_some();
 
-			render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| {
+			render_svg_through_filters(render, filters, compositing.opacity, |render| {
 				render.parent_tag(
 					"g",
 					|attributes| {
@@ -2955,7 +3609,7 @@ fn render_graphic_item_svg(item: ItemRef<'_, Graphic>, next_clips: bool, mask_st
 				);
 			});
 
-			finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode, || {
+			finish_deferred_markup(render, deferred, render_params, blend_mode, || {
 				Graphic::Graphic(Box::new(without_opacity_and_blend_mode(item, element.clone())))
 			});
 		});
@@ -3019,7 +3673,13 @@ fn render_graphic_item_to_vello<'a>(
 		_ => None,
 	};
 
-	let layer = if needs_layer && let Some(rect) = layer_rect {
+	// Content reading what lies beneath it would find nothing inside a layer (its own, or a clipping mask's), so a group holding some renders offscreen instead, where what it drew so far lies beneath
+	let isolated = needs_layer || mask_element_and_transform.is_some();
+	let offscreen = isolated && render_params.render_mode != RenderMode::Outline && nested_effects_read_backdrop(element);
+	let layer = if needs_layer
+		&& !offscreen
+		&& let Some(rect) = layer_rect
+	{
 		scene.push_layer(
 			peniko::Fill::NonZero,
 			peniko::BlendMode::new(blend_mode, peniko::Compose::SrcOver),
@@ -3037,9 +3697,27 @@ fn render_graphic_item_to_vello<'a>(
 		bounds => bounds,
 	};
 	let draw_content = |scene: &mut VelloSceneBuilder| {
-		compositing.draw_with_effects(scene, parent_transform, render_params, effects_bounds, frame, nested_reach.max_element(), |scene| {
-			element.render_to_vello(scene, transform, render_params)
-		});
+		let mut draw = |scene: &mut VelloSceneBuilder| {
+			compositing.draw_with_effects(scene, parent_transform, render_params, effects_bounds, frame, nested_reach.max_element(), |scene| {
+				element.render_to_vello(scene, transform, render_params)
+			});
+		};
+		match (offscreen, bounds) {
+			(false, _) => draw(scene),
+			(true, RenderBoundingBox::None) => {}
+			(true, _) => scene.draw_effects(
+				&Effects::default(),
+				1.,
+				compositing.opacity,
+				blend_mode_attr,
+				true,
+				layer_rect,
+				DAffine2::IDENTITY,
+				None,
+				&mut |_, _| {},
+				&mut draw,
+			),
+		}
 	};
 
 	if next_clips && mask_element_and_transform.is_none() {
@@ -3054,21 +3732,22 @@ fn render_graphic_item_to_vello<'a>(
 			*mask_element_and_transform = None;
 		}
 
-		if let Some(rect) = layer_rect {
-			scene.push_layer(peniko::Fill::NonZero, peniko::Mix::Normal, 1., kurbo::Affine::IDENTITY, &rect);
+		// Content without edges, like a color layer, is clipped in layers covering the whole render
+		let push_layer = |scene: &mut VelloSceneBuilder, blend_mode: peniko::BlendMode| match layer_rect {
+			Some(rect) => scene.push_layer(peniko::Fill::NonZero, blend_mode, 1., kurbo::Affine::IDENTITY, &rect),
+			None => scene.push_viewport_layer(blend_mode, 1.),
+		};
+		let clipped = layer_rect.is_some() || bounds == RenderBoundingBox::Infinite;
+
+		if clipped {
+			push_layer(scene, peniko::Mix::Normal.into());
 			mask_element.render_to_vello(scene, transform_mask, &render_params.for_clipper());
-			scene.push_layer(
-				peniko::Fill::NonZero,
-				peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcIn),
-				1.,
-				kurbo::Affine::IDENTITY,
-				&rect,
-			);
+			push_layer(scene, peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcIn));
 		}
 
 		draw_content(scene);
 
-		if layer_rect.is_some() {
+		if clipped {
 			scene.pop_layer();
 			scene.pop_layer();
 		}
@@ -3092,9 +3771,10 @@ fn collect_graphic_item_metadata(item: ItemRef<'_, Graphic>, metadata: &mut Rend
 	footprint.transform *= item_transform;
 
 	if let Some(layer) = item.layer() {
-		let nested = nested_effects_reach(element, footprint.transform, |_| true);
+		let painted: fn(&EffectOperation) -> bool = |operation| !operation.paints_only_within_content();
+		let nested = nested_effects_reach(element, footprint.transform, painted);
 		let own = (item.attribute::<Effects>(ATTR_EFFECTS)).map_or(DVec2::ZERO, |effects| {
-			effects_reach_around(effects, footprint.transform, || drawn_bounding_box(element, footprint.transform), nested.max_element(), |_| true)
+			effects_reach_around(effects, footprint.transform, || drawn_bounding_box(element, footprint.transform), nested.max_element(), painted)
 		});
 		let reach = (own + nested).max_element();
 		if reach > 0. {
@@ -3189,8 +3869,28 @@ fn add_graphic_item_outline_targets(item: ItemRef<'_, Graphic>, outlines: &mut V
 	outlines.extend(new_outlines);
 }
 
+/// Draws each of the `list`'s items with `draw`, recording them as they're drawn for images of what lies beneath content drawn after them.
+fn render_list_items_svg<T: Clone + Send + Sync + 'static>(list: &List<T>, render: &mut SvgRender, render_params: &RenderParams, mut draw: impl FnMut(usize, &mut SvgRender))
+where
+	List<T>: Render,
+{
+	let record = render.record_drawn(|| list.clone(), render.transform, render_params);
+
+	for index in 0..list.len() {
+		draw(index, render);
+		render.drew_items(record, index + 1);
+	}
+}
+
 impl Render for Graphic {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
+		// A lone item is recorded for images of what lies beneath content drawn after it, as a list records its own items
+		let lone_item = matches!(
+			self,
+			Graphic::Graphic(_) | Graphic::Vector(_) | Graphic::RasterCPU(_) | Graphic::Color(_) | Graphic::Gradient(_) | Graphic::Generator(_) | Graphic::Text(_)
+		);
+		let record = if lone_item { render.record_drawn(|| self.clone(), render.transform, render_params) } else { None };
+
 		match self {
 			Graphic::None(_) | Graphic::NoneList(_) => (),
 			Graphic::Graphic(item) => render_graphic_item_svg(ItemRef::Item(item), false, &mut None, render, render_params),
@@ -3211,6 +3911,8 @@ impl Render for Graphic {
 			Graphic::TextList(list) => list.render_svg(render, render_params),
 			Graphic::StrokeList(_) => (),
 		}
+
+		render.drew_items(record, 1);
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
@@ -3438,6 +4140,8 @@ fn read_artboard_attributes(list: &List<Artboard>, index: usize) -> (DVec2, DVec
 
 impl Render for List<Artboard> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
+		let record = render.record_drawn(|| self.clone(), render.transform, render_params);
+
 		for index in 0..self.len() {
 			let Some(content) = self.element(index).map(Artboard::as_graphic_list) else { continue };
 			let (location, dimensions, background, clip) = read_artboard_attributes(self, index);
@@ -3448,6 +4152,7 @@ impl Render for List<Artboard> {
 			let height = dimensions.y.abs();
 
 			// Background, which goes inside a clipping artboard's group since a clip path isolates what blends inside it from anything outside
+			let outer_transform = render.transform;
 			let background_rect = |render: &mut SvgRender, offset: DVec2| {
 				render.leaf_tag("rect", |attributes| {
 					attributes.push("fill", format!("#{}", SRGBA8::from(background).to_rgb_hex()));
@@ -3459,6 +4164,11 @@ impl Render for List<Artboard> {
 					attributes.push("width", width.to_string());
 					attributes.push("height", height.to_string());
 				});
+
+				// Recorded as the artboard without its content, until the whole artboard is once it's drawn
+				let background_only = || List::new_from_item(Item::from_parts(Artboard::new(List::new()), self.clone_item_attributes(index)));
+				let background = render.record_drawn(background_only, outer_transform, render_params);
+				render.drew_items(background, 1);
 			};
 			if !clip {
 				background_rect(render, DVec2::ZERO);
@@ -3486,24 +4196,29 @@ impl Render for List<Artboard> {
 							y - location.y,
 						)
 						.unwrap();
+						let shapes = || vec![Affine::new(outer_transform.to_cols_array()) * kurbo::Rect::new(x, y, x + width, y + height).to_path(0.1)];
+						attributes.0.record_clip_shapes(&selector, shapes, render_params);
 						attributes.push("clip-path", selector);
 					}
 				},
 				// Artwork content
 				|render| {
+					// Everything inside is in the group's translated user space, the background included
+					let parent_transform = render.transform;
+					render.transform = parent_transform * DAffine2::from_translation(location);
+
 					if clip {
 						background_rect(render, location);
 					}
 
 					let mut render_params = render_params.clone();
 					render_params.artboard_background = Some(background);
-
-					let parent_transform = render.transform;
-					render.transform = parent_transform * DAffine2::from_translation(location);
 					content.render_svg(render, &render_params);
 					render.transform = parent_transform;
 				},
 			);
+
+			render.drew_items(record, index + 1);
 		}
 	}
 
@@ -3580,10 +4295,10 @@ impl Render for List<Graphic> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
 		let mut mask_state = None;
 
-		for index in 0..self.len() {
+		render_list_items_svg(self, render, render_params, |index, render| {
 			let next_clips = index + 1 < self.len() && self.element(index + 1).unwrap().had_clip_enabled();
 			render_graphic_item_svg(ItemRef::ListItem(self, index), next_clips, &mut mask_state, render, render_params);
-		}
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
@@ -3623,17 +4338,10 @@ impl Render for List<Graphic> {
 	}
 }
 
-/// Emits one vector shape as SVG, with no wrapping group of its own.
-/// When `filtered`, the group applying the item's effects takes its opacity and blend mode instead.
-fn render_vector_shape_svg(item: ItemRef<'_, Vector>, vector: &Vector, filtered: bool, folded: Option<&FoldedPaints>, render: &mut SvgRender, render_params: &RenderParams) {
+/// Emits one vector shape as SVG, with no wrapping group of its own, at the `opacity` and `blend_mode` it draws in.
+fn render_vector_shape_svg(item: ItemRef<'_, Vector>, vector: &Vector, opacity: f32, blend_mode: BlendMode, folded: Option<&FoldedPaints>, render: &mut SvgRender, render_params: &RenderParams) {
 	let paths = item.attribute::<List<Path>>(ATTR_PATHS).unwrap_or_else(|| no_paths());
 	let item_transform: DAffine2 = item.attribute_cloned_or_default(ATTR_TRANSFORM);
-	let blend_mode_attr: BlendMode = if filtered { BlendMode::default() } else { item.attribute_cloned_or_default(ATTR_BLEND_MODE) };
-	let opacity = if filtered {
-		1.
-	} else {
-		item.compositing(render_params, item_transform).opacity_without_effects()
-	};
 
 	// The item's own declared appearance wins over one cascading down from an ancestor
 	let own_appearance = item.attribute::<Appearance>(ATTR_APPEARANCE).and_then(Appearance::declared);
@@ -3688,7 +4396,7 @@ fn render_vector_shape_svg(item: ItemRef<'_, Vector>, vector: &Vector, filtered:
 
 	let needs_separate_alignment_fill = can_draw_aligned_stroke && !can_use_paint_order;
 	let override_paint_order = can_draw_aligned_stroke && can_use_paint_order;
-	let use_face_fill = vector.use_face_fill(paths);
+	let use_face_fill = item.fills_faces();
 
 	if needs_separate_alignment_fill && !wants_stroke_below {
 		emit_svg_fill_path(
@@ -3848,8 +4556,8 @@ fn render_vector_shape_svg(item: ItemRef<'_, Vector>, vector: &Vector, filtered:
 			attributes.push("opacity", opacity.to_string());
 		}
 
-		if blend_mode_attr != BlendMode::default() {
-			attributes.push("style", blend_mode_attr.render());
+		if blend_mode != BlendMode::default() {
+			attributes.push("style", blend_mode.render());
 		}
 	});
 
@@ -3882,10 +4590,15 @@ fn render_vector_item_svg(item: ItemRef<'_, Vector>, next_clips: bool, clip_mask
 
 		let mut masker_svg = SvgRender::new();
 		masker_svg.transform = render.transform;
+		masker_svg.open_groups.clip = true;
 		masker.render_svg(&mut masker_svg, &render_params.for_clipper());
 		render.svg_defs.push_str(&masker_svg.svg_defs);
 		render.effect_maps.extend(masker_svg.effect_maps);
 		mask_type.write_to_defs(&mut render.svg_defs, uuid, masker_svg.svg.to_svg_string(), masker_region(&masker, DAffine2::IDENTITY));
+		if mask_type == MaskType::Clip {
+			let masker_to_document = render.transform;
+			render.record_clip_shapes(&format!("url(#mask-{uuid})"), || clip_base_shapes(&masker, masker_to_document), render_params);
+		}
 
 		*clip_mask_state = Some((uuid, mask_type));
 	} else if let Some((uuid, mask_type)) = *clip_mask_state {
@@ -3930,7 +4643,7 @@ fn render_vector_item_svg(item: ItemRef<'_, Vector>, next_clips: bool, clip_mask
 			let bounds = vector.stroke_inclusive_bounding_box_with_transform(paths, DAffine2::IDENTITY, stroke.as_ref())?;
 			Some(frame_of_bounds(bounds, item.attribute_cloned_or_default(ATTR_TRANSFORM)))
 		};
-		let deferred = start_deferred_markup(render, render_params, &compositing, || compositing.bounds_with_frame(bounds(), frame), 0.);
+		let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, || compositing.bounds_with_frame(bounds(), frame), true, 0.);
 		// The filter's maps are of the effects that remain after those folded into the paints, which it numbers them by, and the folded ones keep alpha
 		let filters = compositing.svg_filters(render, render_params, bounds, |keeps| {
 			let mut content = effects_content(item, vector.clone(), keeps);
@@ -3940,7 +4653,13 @@ fn render_vector_item_svg(item: ItemRef<'_, Vector>, next_clips: bool, clip_mask
 		let filtered = filters.is_some();
 		let blend_mode: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 
-		render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| {
+		// A filter's wrapping group takes the opacity and blend mode instead
+		let (opacity, shape_blend_mode) = match filtered {
+			true => (1., BlendMode::default()),
+			false => (compositing.opacity_without_effects(), blend_mode),
+		};
+
+		render_svg_through_filters(render, filters, compositing.opacity, |render| {
 			// The item's own filters read its paints around each pixel, so a pattern paint's images and maps cover past the view as far as they read
 			let own_reach = if filtered {
 				compositing.effects.map_or(0., |(effects, _)| effects.read_reach(render.transform * compositing.content_transform))
@@ -3948,11 +4667,11 @@ fn render_vector_item_svg(item: ItemRef<'_, Vector>, next_clips: bool, clip_mask
 				0.
 			};
 			render.ancestors_reach += own_reach;
-			render_vector_shape_svg(item, vector, filtered, folded.as_ref(), render, render_params);
+			render_vector_shape_svg(item, vector, opacity, shape_blend_mode, folded.as_ref(), render, render_params);
 			render.ancestors_reach -= own_reach;
 		});
 
-		finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode, || {
+		finish_deferred_markup(render, deferred, render_params, blend_mode, || {
 			Graphic::Vector(Box::new(without_opacity_and_blend_mode(item, vector.clone())))
 		});
 	};
@@ -4504,11 +5223,11 @@ impl Render for List<Vector> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
 		let mut clip_mask_state: Option<(u64, MaskType)> = None;
 
-		for index in 0..self.len() {
+		render_list_items_svg(self, render, render_params, |index, render| {
 			// A clip-flagged item is masked by its nearest preceding unflagged sibling, which a consecutive run shares
 			let next_clips = index + 1 < self.len() && self.attribute_cloned_or_default::<bool>(ATTR_CLIPPING_MASK, index + 1);
 			render_vector_item_svg(ItemRef::ListItem(self, index), next_clips, &mut clip_mask_state, render, render_params);
-		}
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, parent_transform: DAffine2, render_params: &RenderParams) {
@@ -4678,6 +5397,7 @@ fn render_raster_cpu_item_svg(item: ItemRef<'_, Raster<CPU>>, render: &mut SvgRe
 	let transform: DAffine2 = item.attribute_cloned_or_default(ATTR_TRANSFORM);
 	let blend_mode_attr: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 	let compositing = item.compositing(render_params, transform);
+	let render_params = &embedding_images_to_blend(render, render_params, &compositing);
 
 	if image.data.is_empty() {
 		return;
@@ -4697,7 +5417,7 @@ fn render_raster_cpu_item_svg(item: ItemRef<'_, Raster<CPU>>, render: &mut SvgRe
 	};
 
 	let bounds = || RenderBoundingBox::Rectangle((transform * Quad::from_box([DVec2::ZERO, DVec2::ONE])).bounding_box());
-	let deferred = start_deferred_markup(render, render_params, &compositing, bounds, 0.);
+	let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, bounds, true, 0.);
 	// The filter's maps are of the adjusted image with the effects that remain, which the filter numbers them by
 	let filters = compositing.svg_filters(render, render_params, bounds, |keeps| {
 		let mut content = effects_content(item, image.clone(), keeps);
@@ -4711,12 +5431,12 @@ fn render_raster_cpu_item_svg(item: ItemRef<'_, Raster<CPU>>, render: &mut SvgRe
 		None => (compositing.opacity_without_effects(), blend_mode_attr),
 	};
 
-	render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| {
+	render_svg_through_filters(render, filters, compositing.opacity, |render| {
 		render_raster_cpu_image_svg(image, transform, opacity, blend_mode, render, render_params)
 	});
 
 	// The GPU carries out the leading adjustments too, on the image as it was
-	finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode_attr, || {
+	finish_deferred_markup(render, deferred, render_params, blend_mode_attr, || {
 		Graphic::RasterCPU(Box::new(without_opacity_and_blend_mode(item, source_image.clone())))
 	});
 }
@@ -4893,8 +5613,8 @@ fn render_generator_item_svg(item: ItemRef<'_, Generator>, render: &mut SvgRende
 	let image_transform = transform * DAffine2::from_translation(area[0]) * DAffine2::from_scale(area[1] - area[0]);
 	let bounds = (image_transform * Quad::from_box([DVec2::ZERO, DVec2::ONE])).bounding_box();
 
-	let deferred = start_deferred_markup(render, render_params, &compositing, || RenderBoundingBox::Rectangle(bounds), 0.);
-	let filters = compositing.svg_filters_within(render, render_params, bounds, |keeps| {
+	let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, || RenderBoundingBox::Rectangle(bounds), false, 0.);
+	let filters = compositing.svg_filters_within(render, render_params, bounds, false, |keeps| {
 		let mut content = effects_content(item, generator, keeps);
 		content.set_attribute(ATTR_EFFECTS, compositing.effects.map(|(effects, _)| effects.clone()).unwrap_or_default());
 		Graphic::Generator(content)
@@ -4905,13 +5625,11 @@ fn render_generator_item_svg(item: ItemRef<'_, Generator>, render: &mut SvgRende
 		Some(_) => (1., BlendMode::default()),
 		None => (compositing.opacity_without_effects(), blend_mode_attr),
 	};
-	render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| {
+	render_svg_through_filters(render, filters, compositing.opacity, |render| {
 		render_raster_cpu_image_svg(&image, image_transform, opacity, blend_mode, render, render_params)
 	});
 
-	finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode_attr, || {
-		Graphic::Generator(without_opacity_and_blend_mode(item, generator))
-	});
+	finish_deferred_markup(render, deferred, render_params, blend_mode_attr, || Graphic::Generator(without_opacity_and_blend_mode(item, generator)));
 }
 
 /// The part of an item's own space in view, which `transform` places, grown past the view by `reach` in document pixels, with the pixels across and down it covers in the view.
@@ -4989,9 +5707,9 @@ fn render_generator_item_to_vello(item: ItemRef<'_, Generator>, scene: &mut Vell
 
 impl Render for List<Generator> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		for index in 0..self.len() {
-			render_generator_item_svg(ItemRef::ListItem(self, index), render, render_params);
-		}
+		render_list_items_svg(self, render, render_params, |index, render| {
+			render_generator_item_svg(ItemRef::ListItem(self, index), render, render_params)
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
@@ -5038,9 +5756,9 @@ fn add_unit_square_click_target(transform: DAffine2, click_targets: &mut Vec<Cli
 
 impl Render for List<Raster<CPU>> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		for index in 0..self.len() {
-			render_raster_cpu_item_svg(ItemRef::ListItem(self, index), render, render_params);
-		}
+		render_list_items_svg(self, render, render_params, |index, render| {
+			render_raster_cpu_item_svg(ItemRef::ListItem(self, index), render, render_params)
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
@@ -5156,9 +5874,9 @@ impl Render for List<brush_types::Stroke> {
 // For Vello, the scene records a viewport fill that covers whatever area each render draws.
 impl Render for List<Color> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		for index in 0..self.len() {
-			render_color_item_svg(ItemRef::ListItem(self, index), render, render_params);
-		}
+		render_list_items_svg(self, render, render_params, |index, render| {
+			render_color_item_svg(ItemRef::ListItem(self, index), render, render_params)
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, parent_transform: DAffine2, render_params: &RenderParams) {
@@ -5173,34 +5891,33 @@ fn render_color_item_svg(item: ItemRef<'_, Color>, render: &mut SvgRender, rende
 	let Some(&color) = item.element() else { return };
 	let compositing = item.compositing(render_params, item.attribute_cloned_or_default(ATTR_TRANSFORM));
 
-	// Leading masks that give the color edges let its effects be carried out within them like any other content's, and filters and warps, which change even a flat color, carry them out over the area in view
+	// Leading masks that give the color edges let its effects be carried out within them like any other content's, and filters, warps, or Blend Ifs spanning runs carry them out over the area in view
 	let extent = compositing
 		.effects
 		.and_then(|(effects, _)| masks::masked_extent(effects, compositing.placement).or_else(|| filtered_endless_area(effects, &compositing, render, render_params)));
 	if let Some(extent) = extent {
 		let blend_mode: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 		let bounds = || RenderBoundingBox::Rectangle(extent);
-		let deferred = start_deferred_markup(render, render_params, &compositing, bounds, 0.);
-		let filters = compositing.svg_filters_within(render, render_params, extent, |keeps| Graphic::Color(effects_content(item, color, keeps)));
+		let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, bounds, false, 0.);
+		let filters = compositing.svg_filters_within(render, render_params, extent, false, |keeps| Graphic::Color(effects_content(item, color, keeps)));
 
 		// Without filters, as in an effect space that collapses, the color takes its opacity and blend mode as if its masks left it without edges
 		let filtered = filters.is_some();
-		render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| match filtered {
+		render_svg_through_filters(render, filters, compositing.opacity, |render| match filtered {
 			true => emit_endless_color(render, color, 1., BlendMode::Normal, None),
 			false => render_edgeless_color_svg(item, render, &compositing, color, render_params),
 		});
-		finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode, || {
-			Graphic::Color(without_opacity_and_blend_mode(item, color))
-		});
+		finish_deferred_markup(render, deferred, render_params, blend_mode, || Graphic::Color(without_opacity_and_blend_mode(item, color)));
 		return;
 	}
 
 	render_edgeless_color_svg(item, render, &compositing, color, render_params);
 }
 
-/// Whether the effects change endless content (like a color or gradient filling everything) over the area in view, as filters reading its details do, and warps within their frames.
-fn changes_endless_content_in_view(effects: &Effects) -> bool {
-	graphic_types::filters::has_filters(effects) || warps_change_endless_content(effects)
+/// Whether endless content carries out its `effects` over the area in view rather than on its paint: for filters and warps, which change even a flat color,
+/// and for Blend Ifs spanning effect runs, which the paint's layers can't carry from one run to the next.
+fn carried_out_in_view(effects: &Effects) -> bool {
+	graphic_types::filters::has_filters(effects) || warps_change_endless_content(effects) || blend_ifs_span_runs(effects)
 }
 
 /// Whether any of the effects is a warp that changes something, which it does within its frame even to endless content.
@@ -5208,9 +5925,9 @@ fn warps_change_endless_content(effects: &Effects) -> bool {
 	effects.operations().any(|operation| operation.is_warp() && !operation.changes_nothing())
 }
 
-/// The area in view in the current user space, grown past it by how far the `effects` and the groups around them read, for endless content that its filters or warps change there, if it has any.
+/// The area in view in the current user space, grown past it by how far the `effects` and the groups around them read, for endless content carrying them out there (see [`carried_out_in_view`]).
 fn filtered_endless_area(effects: &Effects, compositing: &ItemCompositing, render: &SvgRender, render_params: &RenderParams) -> Option<[DVec2; 2]> {
-	if !changes_endless_content_in_view(effects) {
+	if !carried_out_in_view(effects) {
 		return None;
 	}
 	let own_reach = effects
@@ -5221,7 +5938,7 @@ fn filtered_endless_area(effects: &Effects, compositing: &ItemCompositing, rende
 
 /// Emits a color filling everything, which its masks may confine, with its compositing carried out on the color and its masks rather than by filters.
 fn render_edgeless_color_svg(item: ItemRef<'_, Color>, render: &mut SvgRender, compositing: &ItemCompositing, color: Color, render_params: &RenderParams) {
-	// Random field filters (like Add Noise) change it within the area in view, through filters taking the adjustments before them on the color itself
+	// Random field filters (like Speckle) change it within the area in view, through filters taking the adjustments before them on the color itself
 	let field_filters = endless_field_filters(compositing, None, render, render_params, |effects, keeps, adjustments| {
 		let mut content = effects_content(item, adjusted_color(color, adjustments), keeps);
 		content.set_attribute(ATTR_EFFECTS, effects);
@@ -5229,14 +5946,12 @@ fn render_edgeless_color_svg(item: ItemRef<'_, Color>, render: &mut SvgRender, c
 	});
 	if let Some((filters, adjustments)) = field_filters {
 		let color = adjusted_color(color, &adjustments);
-		return render_svg_through_filters(render, Some(filters), compositing.opacity, render_params.to_canvas(), |render| {
-			emit_endless_color(render, color, 1., BlendMode::Normal, None)
-		});
+		return render_svg_through_filters(render, Some(filters), compositing.opacity, |render| emit_endless_color(render, color, 1., BlendMode::Normal, None));
 	}
 
 	// SVG filters change nothing else visible about an endless color, so its adjustments are carried out on the color itself
-	let paint = compositing.endless_paint();
-	let shown = filled_color(color, &paint.adjustments, paint.fill);
+	let paint = compositing.endless_color_paint(color);
+	let shown = paint.shown_color(color, paint.fill);
 	let full_alpha = adjusted_color(color, &paint.adjustments).a();
 
 	// The masks among its effects wrap it in a group, which takes its blend mode so it blends with what lies beneath the group
@@ -5286,14 +6001,27 @@ fn emit_endless_shape(attributes: &mut SvgRenderAttrs, rect: Option<(DVec2, DVec
 	attributes.push("points", format!("{extent},{extent} -{extent},{extent} -{extent},-{extent} {extent},-{extent}"));
 }
 
-/// For endless content (a color or gradient filling everything) with random field filters (like Add Noise), the adjustments before the first of them, which its paint takes instead,
-/// and the effects from there that change it: the random field filters with the adjustments, blurs, and masks after them. Its other effects have no edges to cast from. `None` without a random field filter.
+/// For endless content (a color or gradient filling everything) with random field filters (like Speckle), the adjustments before the first of them, which its paint takes instead,
+/// and the effects from there that change it: the random field filters with the adjustments, blurs, masks, and Blend Ifs' content ranges after them. Its other effects have no edges to cast from. `None` without a random field filter.
 fn endless_field_effects(compositing: &ItemCompositing) -> Option<(Vec<Adjustment>, Effects)> {
 	let (effects, fill) = compositing.effects?;
-	let shown_effects = effects.keeping(|operation| {
-		let changes_endless_content = matches!(operation, EffectOperation::Adjustment(_) | EffectOperation::Blur { .. } | EffectOperation::Mask { .. });
-		!operation.changes_nothing() && (changes_endless_content || is_random_field_filter(operation))
+	let mut shown_effects = effects.keeping(|operation| match operation {
+		EffectOperation::BlendIf(ranges) => !ranges.content.show_everything(),
+		operation => {
+			let changes_endless_content = matches!(operation, EffectOperation::Adjustment(_) | EffectOperation::Blur { .. } | EffectOperation::Mask { .. });
+			!operation.changes_nothing() && (changes_endless_content || is_random_field_filter(operation))
+		}
 	});
+
+	// Content without bounds reads nothing beneath it, so a Blend If acts by its content's ranges alone
+	for index in 0..shown_effects.len() {
+		if let Some(effect) = shown_effects.0.element_mut(index)
+			&& let EffectOperation::BlendIf(ranges) = effect.operation()
+		{
+			let underlying = Default::default();
+			*effect = graphic_types::Effect::new(&EffectOperation::BlendIf(Box::new(BlendIfRanges { underlying, ..*ranges })));
+		}
+	}
 	let shown: Vec<EffectOperation> = shown_effects.operations().collect();
 	if !shown.iter().any(is_random_field_filter) {
 		return None;
@@ -5305,7 +6033,7 @@ fn endless_field_effects(compositing: &ItemCompositing) -> Option<(Vec<Adjustmen
 		.take_while(|(index, operation)| match operation {
 			EffectOperation::Adjustment(Adjustment::ColorOverlay { .. }) => {
 				let with_content = *index < layers.flattened || layers.layer_of(EffectCapture { index: *index, plane: 0 }) == layers.content_layer();
-				fill == 1. && with_content
+				fill == 1. && with_content && paint_overlay_folds(&shown, *index)
 			}
 			EffectOperation::Adjustment(adjustment) => fill == 1. || raster_kernels::adjustments::preserves_alpha(adjustment),
 			_ => false,
@@ -5349,7 +6077,7 @@ fn endless_field_filters(
 
 	let filters = compositing
 		.with_remaining_effects(&remaining)
-		.svg_filters_within(render, render_params, area, |keeps| content(remaining.clone(), keeps, &adjustments))?;
+		.svg_filters_within(render, render_params, area, false, |keeps| content(remaining.clone(), keeps, &adjustments))?;
 	Some((filters, adjustments))
 }
 
@@ -5423,8 +6151,8 @@ fn render_color_item_to_vello(item: ItemRef<'_, Color>, scene: &mut VelloSceneBu
 
 	let blend_mode: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 
-	// Leading masks that give the color edges let its effects be carried out within them like any other content's, and filters and warps, which change even a flat color, carry them out over the area in view, as in SVG
-	let carried_out = |effects: &Effects| masks::masked_extent(effects, compositing.placement).is_some() || changes_endless_content_in_view(effects);
+	// Leading masks that give the color edges let its effects be carried out within them like any other content's, and filters, warps, or Blend Ifs spanning runs carry them out over the area in view, as in SVG
+	let carried_out = |effects: &Effects| masks::masked_extent(effects, compositing.placement).is_some() || carried_out_in_view(effects);
 	if compositing.effects.is_some_and(|(effects, _)| carried_out(effects)) {
 		let vello_color = SRGBA8::from(color).to_peniko_color();
 		return draw_endless_item_with_effects(scene, &compositing, blend_mode, parent_transform, render_params, |scene| scene.fill_viewport(vello_color, None));
@@ -5437,8 +6165,8 @@ fn render_color_item_to_vello(item: ItemRef<'_, Color>, scene: &mut VelloSceneBu
 		return draw_endless_item_with_effects(scene, &compositing, blend_mode, parent_transform, render_params, |scene| scene.fill_viewport(vello_color, None));
 	}
 
-	let paint = compositing.endless_paint();
-	let shown = SRGBA8::from(filled_color(color, &paint.adjustments, paint.fill)).to_peniko_color();
+	let paint = compositing.endless_color_paint(color);
+	let shown = SRGBA8::from(paint.shown_color(color, paint.fill)).to_peniko_color();
 	let full_alpha = adjusted_color(color, &paint.adjustments).a();
 
 	let masks = endless_masks(&compositing);
@@ -5503,9 +6231,9 @@ impl Render for List<Gradient> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
 		let thumbnail_rect = gradient_thumbnail_rect(render_params);
 
-		for index in 0..self.len() {
-			render_gradient_item_svg_with_thumbnail_rect(ItemRef::ListItem(self, index), thumbnail_rect, render, render_params);
-		}
+		render_list_items_svg(self, render, render_params, |index, render| {
+			render_gradient_item_svg_with_thumbnail_rect(ItemRef::ListItem(self, index), thumbnail_rect, render, render_params)
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, parent_transform: DAffine2, render_params: &RenderParams) {
@@ -5537,23 +6265,23 @@ fn render_gradient_item_svg_with_thumbnail_rect(item: ItemRef<'_, Gradient>, thu
 	let compositing = item.compositing(render_params, item.attribute_cloned_or_default(ATTR_TRANSFORM));
 	let settings = gradient_settings_from_item(item);
 
-	// Leading masks that give the gradient edges let its effects be carried out within them like any other content's, and filters reading its details and warps carry them out over the area in view
+	// Leading masks that give the gradient edges let its effects be carried out within them like any other content's, and filters reading its details, warps, or Blend Ifs spanning runs carry them out over the area in view
 	let extent = compositing
 		.effects
 		.and_then(|(effects, _)| masks::masked_extent(effects, compositing.placement).or_else(|| filtered_endless_area(effects, &compositing, render, render_params)));
 	if let Some(extent) = extent.filter(|_| thumbnail_rect.is_none()) {
 		let blend_mode: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 		let bounds = || RenderBoundingBox::Rectangle(extent);
-		let deferred = start_deferred_markup(render, render_params, &compositing, bounds, 0.);
-		let filters = compositing.svg_filters_within(render, render_params, extent, |keeps| Graphic::Gradient(effects_content(item, source_gradient.clone(), keeps)));
+		let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, bounds, false, 0.);
+		let filters = compositing.svg_filters_within(render, render_params, extent, false, |keeps| Graphic::Gradient(effects_content(item, source_gradient.clone(), keeps)));
 
 		// Without filters, as in an effect space that collapses, the gradient takes its opacity and blend mode as if its masks left it without edges
 		let filtered = filters.is_some();
-		render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| match filtered {
+		render_svg_through_filters(render, filters, compositing.opacity, |render| match filtered {
 			true => render_gradient_shape_svg(item, source_gradient, settings, None, 1., BlendMode::Normal, render, render_params),
 			false => render_edgeless_gradient_svg(item, source_gradient, settings, None, &compositing, render, render_params),
 		});
-		finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode, || {
+		finish_deferred_markup(render, deferred, render_params, blend_mode, || {
 			Graphic::Gradient(without_opacity_and_blend_mode(item, source_gradient.clone()))
 		});
 		return;
@@ -5572,7 +6300,7 @@ fn render_edgeless_gradient_svg(
 	render: &mut SvgRender,
 	render_params: &RenderParams,
 ) {
-	// Random field filters (like Add Noise) change it within the area in view, through filters taking the adjustments before them along its ramp
+	// Random field filters (like Speckle) change it within the area in view, through filters taking the adjustments before them along its ramp
 	let field_filters = endless_field_filters(compositing, thumbnail_rect, render, render_params, |effects, keeps, adjustments| {
 		let mut content = match adjusted_gradient(source_gradient, settings, adjustments, 1.) {
 			// An adjusted ramp may be read with other settings
@@ -5593,7 +6321,7 @@ fn render_edgeless_gradient_svg(
 			Some((adjusted, settings)) => (Cow::Owned(adjusted), settings),
 			None => (Cow::Borrowed(source_gradient), settings),
 		};
-		return render_svg_through_filters(render, Some(filters), compositing.opacity, render_params.to_canvas(), |render| {
+		return render_svg_through_filters(render, Some(filters), compositing.opacity, |render| {
 			render_gradient_shape_svg(item, &gradient, settings, thumbnail_rect, 1., BlendMode::Normal, render, render_params)
 		});
 	}
@@ -5601,7 +6329,7 @@ fn render_edgeless_gradient_svg(
 	// SVG filters change nothing else visible about an endless gradient, so its adjustments are carried out along its ramp
 	let paint = compositing.endless_paint();
 	let (fill, opacity) = paint.ramp_fill_and_opacity();
-	let (gradient, settings) = match adjusted_gradient(source_gradient, settings, &paint.adjustments, fill) {
+	let (gradient, settings) = match paint.adjusted_gradient(source_gradient, settings, fill) {
 		Some((adjusted, settings)) => (Cow::Owned(adjusted), settings),
 		None => (Cow::Borrowed(source_gradient), settings),
 	};
@@ -5705,8 +6433,8 @@ fn render_gradient_item_to_vello(item: ItemRef<'_, Gradient>, scene: &mut VelloS
 
 	let blend_mode: BlendMode = item.attribute_cloned_or_default(ATTR_BLEND_MODE);
 
-	// Leading masks that give the gradient edges let its effects be carried out within them like any other content's, and filters reading its details and warps carry them out over the area in view, as in SVG
-	let carried_out = |effects: &Effects| masks::masked_extent(effects, compositing.placement).is_some() || changes_endless_content_in_view(effects);
+	// Leading masks that give the gradient edges let its effects be carried out within them like any other content's, and filters reading its details, warps, or Blend Ifs spanning runs carry them out over the area in view, as in SVG
+	let carried_out = |effects: &Effects| masks::masked_extent(effects, compositing.placement).is_some() || carried_out_in_view(effects);
 	if compositing.effects.is_some_and(|(effects, _)| carried_out(effects)) {
 		let (brush, brush_transform) = gradient_brush(item, source_gradient, settings, parent_transform);
 		return draw_endless_item_with_effects(scene, &compositing, blend_mode, parent_transform, render_params, |scene| {
@@ -5730,7 +6458,7 @@ fn render_gradient_item_to_vello(item: ItemRef<'_, Gradient>, scene: &mut VelloS
 	// Its adjustments are carried out along the ramp, as in SVG
 	let paint = compositing.endless_paint();
 	let (fill, opacity) = paint.ramp_fill_and_opacity();
-	let (gradient, settings) = match adjusted_gradient(source_gradient, settings, &paint.adjustments, fill) {
+	let (gradient, settings) = match paint.adjusted_gradient(source_gradient, settings, fill) {
 		Some((adjusted, settings)) => (Cow::Owned(adjusted), settings),
 		None => (Cow::Borrowed(source_gradient), settings),
 	};
@@ -6216,12 +6944,12 @@ fn render_text_item_svg(item: ItemRef<'_, String>, render: &mut SvgRender, rende
 		return;
 	}
 
-	let deferred = start_deferred_markup(render, render_params, &compositing, || layout_bounds, 0.);
+	let (deferred, compositing) = start_deferred_markup(render, render_params, &compositing, || layout_bounds, true, 0.);
 	let filters = compositing.svg_filters(render, render_params, || layout_bounds, |keeps| Graphic::Text(effects_content(item, text.clone(), keeps)));
 	let filtered = filters.is_some();
 
 	// Wrap all glyph <path> elements in a <g> with the item's transform/opacity/blend-mode, which a filter's wrapping group takes instead
-	render_svg_through_filters(render, filters, compositing.opacity, render_params.to_canvas(), |render| {
+	render_svg_through_filters(render, filters, compositing.opacity, |render| {
 		render.parent_tag(
 			"g",
 			|attributes| {
@@ -6259,9 +6987,7 @@ fn render_text_item_svg(item: ItemRef<'_, String>, render: &mut SvgRender, rende
 		);
 	});
 
-	finish_deferred_markup(render, deferred, render_params, &compositing, blend_mode_attr, || {
-		Graphic::Text(without_opacity_and_blend_mode(item, text.clone()))
-	});
+	finish_deferred_markup(render, deferred, render_params, blend_mode_attr, || Graphic::Text(without_opacity_and_blend_mode(item, text.clone())));
 }
 
 /// Draws one item of text content into the Vello scene, laying out its glyphs under the item's styling.
@@ -6392,9 +7118,7 @@ fn add_text_item_click_targets(item: ItemRef<'_, String>, click_targets: &mut Ve
 
 impl Render for List<String> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		for index in 0..self.len() {
-			render_text_item_svg(ItemRef::ListItem(self, index), render, render_params);
-		}
+		render_list_items_svg(self, render, render_params, |index, render| render_text_item_svg(ItemRef::ListItem(self, index), render, render_params));
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
@@ -6418,6 +7142,8 @@ impl Render for List<String> {
 pub enum SvgSegment {
 	Slice(&'static str),
 	String(String),
+	/// Markup showing what lies beneath content reading it, or referencing a mask that does, which copies of what lies beneath can leave out.
+	Backdrop(String),
 }
 
 impl From<String> for SvgSegment {
@@ -6432,6 +7158,15 @@ impl From<&'static str> for SvgSegment {
 	}
 }
 
+impl SvgSegment {
+	pub fn as_str(&self) -> &str {
+		match self {
+			Self::Slice(text) => text,
+			Self::String(text) | Self::Backdrop(text) => text,
+		}
+	}
+}
+
 pub trait RenderSvgSegmentList {
 	fn to_svg_string(&self) -> String;
 }
@@ -6440,10 +7175,7 @@ impl RenderSvgSegmentList for Vec<SvgSegment> {
 	fn to_svg_string(&self) -> String {
 		let mut result = String::new();
 		for segment in self.iter() {
-			result.push_str(match segment {
-				SvgSegment::Slice(x) => x,
-				SvgSegment::String(x) => x,
-			});
+			result.push_str(segment.as_str());
 		}
 		result
 	}
@@ -6460,7 +7192,21 @@ impl SvgRenderAttrs<'_> {
 		self.0.svg.push("\"".into());
 	}
 	pub fn push(&mut self, name: impl Into<SvgSegment>, value: impl Into<SvgSegment>) {
-		self.push_complex(name, move |renderer| renderer.svg.push(value.into()));
+		let (name, value) = (name.into(), value.into());
+		if svg_backdrop::isolates(name.as_str(), value.as_str()) {
+			self.0.open_groups.opening_isolates = true;
+		}
+		if name.as_str() == "clip-path" {
+			self.0.open_groups.opening_clip_path = Some(value.as_str().to_string());
+		}
+		self.push_complex(name, move |renderer| renderer.svg.push(value));
+	}
+	/// Pushes an attribute holding a copy of what lies beneath, as one segment that copies of what lies beneath can leave out (see [`SvgSegment::Backdrop`]).
+	pub fn push_backdrop(&mut self, name: &str, value: &str) {
+		if svg_backdrop::isolates(name, value) {
+			self.0.open_groups.opening_isolates = true;
+		}
+		self.0.svg.push(SvgSegment::Backdrop(format!(r#" {name}="{value}""#)));
 	}
 	pub fn push_val(&mut self, value: impl Into<SvgSegment>) {
 		self.0.svg.push(value.into());
@@ -6956,6 +7702,7 @@ mod tests {
 				_: f32,
 				_: DAffine2,
 				_: Option<graphic_types::resampling::EffectFrame>,
+				_: Option<(&wgpu::Texture, kurbo::Affine)>,
 				_: Option<graphic_types::effects::EffectCapture>,
 				_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 				_: &mut dyn FnMut(&mut VelloSceneBuilder),
@@ -7013,9 +7760,17 @@ mod tests {
 		assert!(content_id.starts_with("effects-content-") && layered.contains(&format!(r##"<use href="#{content_id}""##)), "{layered}");
 		assert_eq!(layered.matches("<path").count(), 1, "{layered}");
 
-		// In the viewport, where images are canvases a copy leaves out, each layer holds the markup again
+		// The viewport copies vector markup the same way
 		let in_viewport = svg(std::slice::from_ref(&red_shadow), &RenderParams::default());
-		assert!(!in_viewport.contains("<use") && in_viewport.matches("<path").count() == 2, "{in_viewport}");
+		assert!(in_viewport.contains("<use") && in_viewport.matches("<path").count() == 1, "{in_viewport}");
+
+		// But an image is a canvas there, which a `<use>` copy leaves out, so its markup is copied into each layer
+		let mut image = Item::new_from_element(Raster::new_cpu(graphic_types::raster_types::Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(10.)));
+		graphic_types::stamp_effect(&mut image, graphic_types::Effect::new(&red_shadow));
+		let mut render = SvgRender::new();
+		List::new_from_item(image).render_svg(&mut render, &RenderParams::default());
+		let image = render.svg.to_svg_string();
+		assert!(!image.contains("<use") && image.matches("data-canvas-placeholder").count() == 2, "{image}");
 
 		// A black shadow multiplying blends normally, so everything draws as one layer
 		let single = svg(&[drop_shadow(180., 3., 0.)], &export);
@@ -7152,6 +7907,7 @@ mod tests {
 			_: f32,
 			_: DAffine2,
 			_: Option<graphic_types::resampling::EffectFrame>,
+			_: Option<(&wgpu::Texture, kurbo::Affine)>,
 			_: Option<graphic_types::effects::EffectCapture>,
 			_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 			_: &mut dyn FnMut(&mut VelloSceneBuilder),
@@ -7271,6 +8027,7 @@ mod tests {
 			_: f32,
 			_: DAffine2,
 			_: Option<graphic_types::resampling::EffectFrame>,
+			_: Option<(&wgpu::Texture, kurbo::Affine)>,
 			_: Option<graphic_types::effects::EffectCapture>,
 			_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 			_: &mut dyn FnMut(&mut VelloSceneBuilder),
@@ -7379,6 +8136,7 @@ mod tests {
 				_: f32,
 				_: DAffine2,
 				frame: Option<graphic_types::resampling::EffectFrame>,
+				_: Option<(&wgpu::Texture, kurbo::Affine)>,
 				_: Option<graphic_types::effects::EffectCapture>,
 				_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 				_: &mut dyn FnMut(&mut VelloSceneBuilder),
@@ -7458,13 +8216,17 @@ mod tests {
 
 	#[test]
 	fn lists_paint_as_far_as_the_effects_nested_anywhere_inside_them_paint() {
-		use graphic_types::EffectOperation;
+		use graphic_types::{EffectKind, EffectOperation};
 
-		// A shadow on a square inside a group paints past the group
+		// A shadow on a square inside a group paints past the group, while an inner shadow paints only within its content
 		let shadow = drop_shadow(135., 20., 5.);
 		let in_group = |effects: &[EffectOperation]| List::new_from_element(Graphic::VectorList(orange_square(effects, 1., 1.)));
 		let square_grown_by = |reach: f64| RenderBoundingBox::Rectangle([DVec2::splat(-reach), DVec2::splat(10. + reach)]);
 		assert_eq!(graphic_list_painted_bounds(&in_group(std::slice::from_ref(&shadow)), true), square_grown_by(shadow.reach()));
+		assert_eq!(
+			graphic_list_painted_bounds(&in_group(&[EffectOperation::default_for(EffectKind::InnerShadow)]), true),
+			square_grown_by(0.)
+		);
 
 		// An SVG with no GPU leaves the shadow out, so it frames the square alone, but it draws a Minimum's grown coverage past the square on its own
 		assert_eq!(graphic_list_painted_bounds(&in_group(std::slice::from_ref(&shadow)), false), square_grown_by(0.));
@@ -7548,10 +8310,15 @@ mod tests {
 			feather: 20.,
 			invert: false,
 		};
+		let background_blur = graphic_types::EffectOperation::BackgroundBlur {
+			radius: 30.,
+			box_blur: false,
+			gamma: false,
+		};
 
-		// A shadow's map is read by the blur after it and by the blur of the group around the item, but not by the mask's feather, which reads another image
+		// A shadow's map is read by the blur after it and by the blur of the group around the item, but not by the mask's feather or the background blur, which read other images
 		let mut group = Item::new_from_element(Graphic::VectorList(orange_square(&[drop_shadow(180., 30., 10.), blur.clone(), feathered_mask], 1., 1.)));
-		group.set_attribute(ATTR_EFFECTS, Effects::from_operations([blur]));
+		group.set_attribute(ATTR_EFFECTS, Effects::from_operations([blur, background_blur]));
 		let mut render = SvgRender::new();
 		List::new_from_item(group).render_svg(
 			&mut render,
@@ -7776,7 +8543,7 @@ mod tests {
 			invert: false,
 		};
 		// A noise of no amount changes nothing either, beside another effect that keeps the effects from being dropped
-		let silent_noise = graphic_types::EffectOperation::AddNoise {
+		let silent_noise = graphic_types::EffectOperation::Speckle {
 			amount: 0.,
 			distribution: graphic_types::NoiseDistribution::Uniform,
 			monochromatic: false,
@@ -8010,6 +8777,48 @@ mod tests {
 	}
 
 	#[test]
+	fn svg_background_blurs_copy_what_lies_beneath_into_a_blurred_group_cut_to_the_content() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let image = |transform: DAffine2| Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, transform);
+		let mut glass = image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)));
+		stamp_effect(
+			&mut glass,
+			Effect::new(&EffectOperation::BackgroundBlur {
+				radius: 2.,
+				box_blur: false,
+				gamma: false,
+			}),
+		);
+		let mut list = List::new_from_item(image(DAffine2::from_scale(DVec2::splat(20.))));
+		list.push(glass);
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The image drawn first is wrapped in a group the glass copies, blurred, beneath its own unfiltered markup, and cut to it by a mask holding that markup
+		let backdrop_start = svg.find(r#"<g id="backdrop-"#).expect("the backdrop is wrapped");
+		let copy = svg.find(r##"<use href="#backdrop-"##).expect("the backdrop is copied");
+		let glass = svg.rfind("<image").expect("the glass is drawn");
+		assert!(backdrop_start < copy && copy < glass && !svg.contains("url(#effects-"), "{svg}");
+		assert!(
+			render.svg_defs.contains(r#"<feGaussianBlur stdDeviation="2" color-interpolation-filters="linearRGB" />"#),
+			"{}",
+			render.svg_defs
+		);
+		let mask = render.svg_defs.split("<mask").nth(1).expect("the backdrop is masked");
+		assert!(mask.contains(r##"mask-type="alpha""##) && mask.contains("<image"), "{}", render.svg_defs);
+	}
+
+	#[test]
 	fn endless_random_fields_leave_overlays_and_alpha_changes_to_the_effects_below_a_full_fill() {
 		use core_types::transfer_curve::TransferCurve;
 		use graphic_types::adjustment::CurvesSettings;
@@ -8020,7 +8829,7 @@ mod tests {
 			blend_mode: BlendMode::Normal,
 			opacity: 100.,
 		});
-		let noise = EffectOperation::AddNoise {
+		let noise = EffectOperation::Speckle {
 			amount: 20.,
 			distribution: NoiseDistribution::Uniform,
 			monochromatic: false,
@@ -8045,6 +8854,1390 @@ mod tests {
 		})));
 		assert_eq!(taken(&alpha_curve, 1.), Some(1));
 		assert_eq!(taken(&alpha_curve, 0.5), Some(0));
+	}
+
+	#[test]
+	fn endless_random_fields_keep_the_blend_ifs_among_the_effects_they_change() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::{Effect, EffectOperation, NoiseDistribution, stamp_effect};
+
+		// A Blend If hiding the darker half of the color as the paint's adjustment leaves it, which the noise's effects then carry out
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray.range_start = 50.;
+		let noise = EffectOperation::Speckle {
+			amount: 20.,
+			distribution: NoiseDistribution::Uniform,
+			monochromatic: false,
+			seed: 0,
+		};
+		let mut item = Item::new_from_element(Color::BLACK);
+		for operation in [EffectOperation::Adjustment(Adjustment::Invert), EffectOperation::BlendIf(Box::new(ranges)), noise] {
+			stamp_effect(&mut item, Effect::new(&operation));
+		}
+
+		let compositing = ItemRef::Item(&item).compositing(&RenderParams::default(), DAffine2::IDENTITY);
+		let (adjustments, remaining) = endless_field_effects(&compositing).expect("the noise changes the color");
+		assert_eq!(adjustments.len(), 1);
+		assert!(matches!(remaining.operations().next(), Some(EffectOperation::BlendIf(_))), "{remaining:?}");
+	}
+
+	#[test]
+	fn svg_endless_random_fields_fade_by_the_blend_ifs_content_ranges_alone() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, NoiseDistribution, stamp_effect};
+
+		// A noisy color over an image, with a Blend If reading its own tones and what lies beneath
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray.range_start = 50.;
+		ranges.underlying.gray.range_start = 50.;
+		let noise = EffectOperation::Speckle {
+			amount: 20.,
+			distribution: NoiseDistribution::Uniform,
+			monochromatic: false,
+			seed: 0,
+		};
+		let mut color = Item::new_from_element(Color::WHITE);
+		for operation in [EffectOperation::BlendIf(Box::new(ranges)), noise] {
+			stamp_effect(&mut color, Effect::new(&operation));
+		}
+		let image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::BLACK))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(20.)));
+
+		let mut render = SvgRender::new();
+		let render_params = RenderParams {
+			for_export: true,
+			view: Some(Footprint {
+				resolution: glam::UVec2::splat(20),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		List::new_from_item(image).render_svg(&mut render, &render_params);
+		List::new_from_item(color).render_svg(&mut render, &render_params);
+
+		// Only its own tones fade it, as on the GPU
+		assert!(render.svg_defs.contains(r#"<filter id="effects-"#), "{}", render.svg_defs);
+		assert!(!render.svg_defs.contains("blend-if-mask-"), "{}", render.svg_defs);
+	}
+
+	#[test]
+	fn svg_endless_colors_fade_by_blend_ifs_where_they_read_the_color() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// Shown only where the gray is at least half, which isn't so of the blue an overlay paints or of black
+		let mut ranges = BlendIfRanges::default();
+		(ranges.content.gray.falloff_start, ranges.content.gray.range_start) = (50., 50.);
+		let blend_if = EffectOperation::BlendIf(Box::new(ranges));
+		let blue = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+			color: Color::BLUE,
+			blend_mode: BlendMode::Normal,
+			opacity: 100.,
+		});
+		let exposure = EffectOperation::Adjustment(Adjustment::Exposure {
+			exposure: 0.1,
+			offset: 0.,
+			gamma_correction: 1.,
+		});
+		let svg_of = |color: Color, operations: &[EffectOperation]| {
+			let mut item = Item::new_from_element(color);
+			operations.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+			let mut render = SvgRender::new();
+			List::new_from_item(item).render_svg(&mut render, &RenderParams::default());
+			render.svg.to_svg_string()
+		};
+
+		// White painted blue and then exposed is read as blue, so it's hidden, as content with edges is
+		let painted = svg_of(Color::WHITE, &[blue, exposure, blend_if.clone()]);
+		assert!(painted.contains(r#"fill-opacity="0""#), "{painted}");
+
+		// Translucent black made opaque before the Blend If reads it is hidden too
+		let make_opaque = EffectOperation::default_for(graphic_types::EffectKind::MakeOpaque);
+		let made_opaque = svg_of(Color::BLACK.with_alpha(0.5), &[make_opaque.clone(), blend_if.clone()]);
+		assert!(made_opaque.contains(r#"fill-opacity="0""#), "{made_opaque}");
+
+		// Black hidden by the Blend If stays hidden when made opaque after it, as content with edges does
+		let hidden_then_made_opaque = svg_of(Color::BLACK, &[blend_if, make_opaque]);
+		assert!(hidden_then_made_opaque.contains(r#"fill-opacity="0""#), "{hidden_then_made_opaque}");
+	}
+
+	#[test]
+	fn endless_gradients_without_stops_fade_the_black_they_read_as_by_blend_ifs() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray.range_start = 50.;
+		let empty = Gradient::from(Vec::<Color>::new());
+		let mut item = Item::new_from_element(empty.clone());
+		stamp_effect(&mut item, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+
+		let paint = ItemRef::Item(&item).compositing(&RenderParams::default(), DAffine2::IDENTITY).endless_paint();
+		let adjusted = paint.adjusted_gradient(&empty, GradientSettings::default(), 1.).map(|(gradient, _)| gradient);
+		assert_eq!(adjusted, Some(Gradient::from(vec![Color::BLACK.with_alpha(0.)])));
+	}
+
+	#[test]
+	fn endless_paint_overlays_paint_over_everything_where_a_blend_if_fades_the_content() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray.range_start = 50.;
+		let overlay = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+			color: Color::RED,
+			blend_mode: BlendMode::Multiply,
+			opacity: 100.,
+		});
+		let paint = |color: Color| {
+			let mut item = Item::new_from_element(color);
+			stamp_effect(&mut item, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+			stamp_effect(&mut item, Effect::new(&overlay));
+			ItemRef::Item(&item).compositing(&RenderParams::default(), DAffine2::IDENTITY).endless_color_paint(color)
+		};
+
+		// A Blend If hiding the darker half of the color fades black like a fill, so a blended overlay paints over what shows through
+		let hidden = paint(Color::BLACK);
+		assert_eq!(hidden.overlays.len(), 1, "{:?}", hidden.adjustments);
+
+		// White shows fully, so the overlay mixes into it as without the Blend If
+		let shown = paint(Color::WHITE);
+		assert!(shown.overlays.is_empty() && shown.adjustments.len() == 1, "{:?}", shown.overlays);
+	}
+
+	#[test]
+	fn svg_masks_between_other_effects_cut_what_background_blurs_blur() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, MaskMode, stamp_effect};
+
+		// A mask between the blur and an adjustment is carried out in the content's filter, and cuts the blurred copy in a mask of its own
+		let image = |transform: DAffine2| Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, transform);
+		let mut glass = image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)));
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		let mask = EffectOperation::Mask {
+			mask: Graphic::from(Color::WHITE),
+			mode: MaskMode::Luminance,
+			density: 50.,
+			feather: 0.,
+			invert: false,
+		};
+		let exposure = EffectOperation::Adjustment(Adjustment::Exposure {
+			exposure: 1.,
+			offset: 0.,
+			gamma_correction: 1.,
+		});
+		[blur, mask, exposure].iter().for_each(|operation| stamp_effect(&mut glass, Effect::new(operation)));
+		let mut list = List::new_from_item(image(DAffine2::from_scale(DVec2::splat(20.))));
+		list.push(glass);
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		let masked = svg.find(r#"<g mask="url(#mask-"#).expect("the copy is masked");
+		let copy = svg.find(r##"<use href="#backdrop-"##).expect("the backdrop is copied");
+		assert!(masked < copy && svg.contains("url(#effects-"), "{svg}");
+	}
+
+	#[test]
+	fn svg_masks_trailing_a_background_blur_fade_its_copy_with_the_content_as_one_layer() {
+		use graphic_types::{Effect, EffectOperation, MaskMode, stamp_effect};
+
+		let mask = EffectOperation::Mask {
+			mask: Graphic::from(Color::WHITE),
+			mode: MaskMode::Luminance,
+			density: 50.,
+			feather: 0.,
+			invert: false,
+		};
+
+		// Glass upright, and glass stretched twice as wide since its effects were stamped, which measure in a space of their own
+		let stretched = DAffine2::from_translation(DVec2::new(10., 5.)) * DAffine2::from_scale(DVec2::new(20., 10.));
+		for (case, placement, fading_group) in [
+			("upright", None, r#"<g mask="url(#mask-"#),
+			("stretched", Some(stretched), r#"<g transform="matrix(2,0,0,1,10,5)" mask="url(#mask-"#),
+		] {
+			let mut glass = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true);
+			stamp_effect(&mut glass, Effect::new(&mask));
+			if let Some(placement) = placement {
+				glass.set_attribute(ATTR_TRANSFORM, placement);
+			}
+			let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+			images.push(glass);
+
+			let mut render = SvgRender::new();
+			images.render_svg(
+				&mut render,
+				&RenderParams {
+					for_export: true,
+					..Default::default()
+				},
+			);
+			let svg = render.svg.to_svg_string();
+
+			// The mask is written once and applies once, as the GPU fades the finished layer: to a group in the effect space around the blurred copy and the content
+			assert_eq!(render.svg_defs.matches(r#"<filter id="mask-strength-"#).count(), 1, "{case}: {}", render.svg_defs);
+			assert_eq!(svg.matches(r#"mask="url(#mask-"#).count(), 1, "{case}: {svg}");
+			let faded = element_markup(&svg, fading_group).unwrap_or_else(|| panic!("{case}: no group fades the copy with the content in {svg}"));
+			assert!(faded.contains(r##"<use href="#backdrop-"##) && faded.contains("<image"), "{case}: {svg}");
+			assert!(!render.svg_defs.contains("<feImage"), "{case}: the content's filter leaves the mask to the group: {}", render.svg_defs);
+		}
+	}
+
+	#[test]
+	fn svg_blend_ifs_weigh_the_content_in_its_filter_and_mask_every_layer_by_what_lies_beneath() {
+		use graphic_types::blend_if::BlendIfRanges;
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let image = |transform: DAffine2| Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, transform);
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray.range_start = 40.;
+		ranges.underlying.red.falloff_end = 60.;
+		let mut item = image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)));
+		stamp_effect(&mut item, Effect::new(&EffectOperation::default_for(graphic_types::EffectKind::DropShadow)));
+		stamp_effect(&mut item, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+		let mut list = List::new_from_item(image(DAffine2::from_scale(DVec2::splat(20.))));
+		list.push(item);
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The content's own gray is looked up in a table of the range's weights within its filter, which fades it before the shadow is knocked out by it
+		let effects_filter = render.svg_defs.split(r#"<filter id="effects-"#).nth(1).expect("the content is filtered");
+		assert!(effects_filter.contains(r#"values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.3 0.59 0.11 0 0.0000196"#), "{}", render.svg_defs);
+		assert!(effects_filter.contains(r#"<feFuncA type="table" tableValues="0 "#), "{}", render.svg_defs);
+
+		// What lies beneath is copied into a mask that filters it into its weights, which every layer takes
+		let mask = render.svg_defs.split(r#"<mask id="blend-if-mask-"#).nth(1).expect("the layers are masked");
+		assert!(mask.contains(r##"<use href="#backdrop-"##) && mask.contains(r#"filter="url(#blend-if-"#), "{}", render.svg_defs);
+		assert!(svg.contains(r#"mask="url(#blend-if-mask-"#), "{svg}");
+	}
+
+	/// A 2 by 2 white raster placed by `transform` with a Blend If row of `ranges`, and a row of Vibrance after it if `deferred`, which no filter expresses.
+	fn blend_if_image(transform: DAffine2, ranges: graphic_types::blend_if::BlendIfRanges, deferred: bool) -> Item<Raster<CPU>> {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, transform);
+		stamp_effect(&mut image, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+		if deferred {
+			stamp_effect(&mut image, Effect::new(&EffectOperation::Adjustment(Adjustment::Vibrance { vibrance: 0., saturation: -100. })));
+		}
+		image
+	}
+
+	#[test]
+	fn svg_blend_ifs_mask_the_image_standing_in_for_content_no_filter_expresses_and_copy_no_canvases() {
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_start = 50.;
+		let backdrop = || blend_if_image(DAffine2::from_scale(DVec2::splat(20.)), Default::default(), false);
+		let item = blend_if_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), ranges, true);
+
+		// Exported, the image the GPU renders of the content takes the mask, with the image's markup beneath it in the copy
+		let mut list = List::new_from_item(backdrop());
+		list.push(item.clone());
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let deferred = render.deferred_images.first().expect("the content is deferred");
+		assert!(deferred.mask.as_ref().is_some_and(|mask| mask.starts_with("url(#blend-if-mask-")), "{}", render.svg_defs);
+
+		// In the viewport, the copy in the mask leaves out the canvases standing in for images, which a mask can't draw
+		let mut list = List::new_from_item(backdrop());
+		list.push(blend_if_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), ranges, false));
+		let mut render = SvgRender::new();
+		list.render_svg(&mut render, &RenderParams::default());
+		let mask = render.svg_defs.split(r#"<mask id="blend-if-mask-"#).nth(1).expect("the layers are masked");
+		assert!(
+			!mask.contains("data-canvas-placeholder") && render.svg.to_svg_string().contains("data-canvas-placeholder"),
+			"{}",
+			render.svg_defs
+		);
+	}
+
+	/// A 20 unit white image under `count` images, each a unit farther along the diagonal, hidden where light tones lie beneath them by Blend If.
+	fn stacked_blend_ifs(count: usize) -> List<Raster<CPU>> {
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_end = 40.;
+		ranges.underlying.gray.falloff_end = 60.;
+
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		for index in 0..count {
+			images.push(blend_if_image(
+				DAffine2::from_translation(DVec2::splat(index as f64)) * DAffine2::from_scale(DVec2::splat(10.)),
+				ranges,
+				false,
+			));
+		}
+		images
+	}
+
+	/// The markup inside each mask fading layers by Blend If's ranges of what lies beneath, in the order they're written to the `defs`.
+	fn blend_if_masks(defs: &str) -> Vec<&str> {
+		defs.split(r#"<mask id="blend-if-mask-"#).skip(1).filter_map(|rest| rest.split("</mask>").next()).collect()
+	}
+
+	#[test]
+	fn svg_blend_ifs_over_other_copies_of_what_lies_beneath_mask_by_an_embedded_image_of_it_rather_than_nested_copies() {
+		// Exported, the lowest masks by a copy of what lies beneath in markup, while in the viewport a canvas draws the white image, which no mask can read, so it masks by an image too
+		for (case, render_params, copies) in [
+			(
+				"exported",
+				RenderParams {
+					for_export: true,
+					..Default::default()
+				},
+				1,
+			),
+			("in the viewport", RenderParams::default(), 0),
+		] {
+			for count in [2, 3, 5] {
+				let mut render = SvgRender::new();
+				stacked_blend_ifs(count).render_svg(&mut render, &render_params);
+
+				// None is dropped and none holds another's copy
+				let masks = blend_if_masks(&render.svg_defs);
+				assert_eq!(masks.len(), count, "{case}, {count}: {}", render.svg_defs);
+				for mask in &masks[..copies] {
+					assert!(mask.contains(r##"<use href="#backdrop-"##) && !deferred_image::holds_image_markers(mask), "{case}, {count}: {mask}");
+				}
+
+				// The others mask by an image of the white image and the ones beneath them, reading no farther than the view, which a mask draws only when embedded
+				assert_eq!(render.deferred_images.len(), count - copies, "{case}, {count}");
+				for (index, image) in render.deferred_images.iter().enumerate() {
+					let mask = masks[index + copies];
+					assert_eq!(drawn_beneath(image), [index + copies + 1], "{case}, {count}");
+					assert_eq!(image.margin, 0., "{case}, {count}");
+					assert!(!image.render_params.to_canvas(), "{case}, {count}");
+					assert!(mask.contains(&deferred_image::image_markers(image.id).0), "{case}, {count}: {mask}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn svg_blend_ifs_where_no_image_can_replace_markup_leave_the_masks_beneath_out_of_theirs() {
+		const COUNT: usize = 20;
+		let mut render = SvgRender::new();
+		let thumbnail = RenderParams {
+			thumbnail: true,
+			..Default::default()
+		};
+		stacked_blend_ifs(COUNT).render_svg(&mut render, &thumbnail);
+
+		// Every image is masked, only the lowest by a copy it references
+		let masks = blend_if_masks(&render.svg_defs);
+		assert!(render.deferred_images.is_empty());
+		assert_eq!(masks.len(), COUNT, "{}", render.svg_defs);
+		assert_eq!(render.svg_defs.matches(r##"<use href="#backdrop-"##).count(), 1, "{}", render.svg_defs);
+
+		// Each above copies the images beneath without the masks they take, so it grows with them rather than doubling
+		for (index, mask) in masks.iter().enumerate().skip(1) {
+			assert!(mask.contains("<image") && !mask.contains("blend-if-mask-"), "mask {index}: {mask}");
+			assert!(mask.len() <= (index + 1) * masks[1].len(), "mask {index} holds {} bytes against {}", mask.len(), masks[1].len());
+		}
+	}
+
+	#[test]
+	fn svg_blend_if_masks_stay_in_the_user_space_around_transformed_layers() {
+		// The content is stretched twice as wide after its Blend If was stamped
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_start = 50.;
+		let mut item = blend_if_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), ranges, false);
+		item.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::new(10., 5.)) * DAffine2::from_scale(DVec2::new(20., 10.)));
+		let mut list = List::new_from_item(blend_if_image(DAffine2::from_scale(DVec2::splat(20.)), Default::default(), false));
+		list.push(item);
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The mask goes on a group around the layer, which transforms into the stretched space within it
+		let (before_mask, after_mask) = svg.split_once(r#"mask="url(#blend-if-mask-"#).expect("the layer is masked");
+		let masked_tag = &before_mask[before_mask.rfind("<g").expect("a group takes the mask")..];
+		assert!(!masked_tag.contains("transform"), "{svg}");
+		assert!(after_mask.contains(r#"<g transform="matrix(2,0,0,1,10,5)""#), "{svg}");
+	}
+
+	/// The mask an item's layers take for its Blend If ranges of what lies beneath, in the viewport, over a white background with the `beneath` items, all over the item.
+	fn viewport_blend_if_mask(beneath: Vec<Graphic>) -> (String, String, Vec<DeferredImage>) {
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_end = 40.;
+		ranges.underlying.gray.falloff_end = 60.;
+		let item = blend_if_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), ranges, false);
+
+		let mut list = List::new_from_element(Graphic::from(Color::WHITE));
+		beneath.into_iter().for_each(|graphic| list.push(Item::new_from_element(graphic)));
+		list.push(Item::new_from_element(Graphic::from(item)));
+		let mut render = SvgRender::new();
+		list.render_svg(&mut render, &RenderParams::default());
+
+		let mask = render
+			.svg_defs
+			.split(r#"<mask id="blend-if-mask-"#)
+			.nth(1)
+			.and_then(|rest| rest.split("</mask>").next())
+			.expect("the layers are masked");
+		(mask.to_string(), render.svg.to_svg_string(), render.deferred_images)
+	}
+
+	#[test]
+	fn svg_blend_ifs_in_the_viewport_over_canvases_mask_by_an_embedded_image_of_what_lies_beneath() {
+		use graphic_types::raster_types::Image;
+
+		// A dark photo the viewport draws through a canvas, partly covered by a white panel
+		let photo = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::BLACK))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(20.)));
+		let mut panel = orange_square_item(&[], 1., 1.).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(10.)));
+		panel.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(Color::WHITE))));
+		let (mask, _, deferred_images) = viewport_blend_if_mask(vec![Graphic::from(photo), Graphic::VectorList(List::new_from_item(panel))]);
+
+		// The mask can't draw the photo's canvas, so it reads an image the GPU renders of the white background, the photo, and the panel, embedded, as later readers' images are
+		let [image] = &deferred_images[..] else {
+			panic!("expected one image, got {}", deferred_images.len())
+		};
+		assert_eq!(drawn_beneath(image), [3]);
+		assert!(!image.render_params.to_canvas());
+		assert!(
+			mask.contains(&deferred_image::image_markers(image.id).0) && !mask.contains("<foreignObject") && !mask.contains("deferred-cover"),
+			"{mask}"
+		);
+	}
+
+	#[test]
+	fn svg_blend_ifs_in_the_viewport_read_shadows_and_the_gpus_images_beneath_through_an_image_of_them() {
+		use graphic_types::EffectOperation;
+		use graphic_types::raster_types::Image;
+
+		// A photo, a square casting a shadow, and a square smeared by a Motion Blur, which the GPU renders as an image in place of its markup
+		let photo = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::BLACK))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(20.)));
+		let shadowed = orange_square(&[drop_shadow(180., 3., 0.)], 1., 1.);
+		let smear = EffectOperation::MotionBlur {
+			angle: 0.,
+			distance: 4.,
+			gamma: false,
+		};
+		let smeared = orange_square(&[smear], 1., 1.);
+		let (mask, svg, deferred_images) = viewport_blend_if_mask(vec![Graphic::from(photo), Graphic::VectorList(shadowed), Graphic::VectorList(smeared)]);
+
+		// The smear's image and the mask's image of all four beneath, which the GPU renders as it draws them, the shadow and the smear included
+		let [smeared, beneath] = &deferred_images[..] else {
+			panic!("expected two images, got {}", deferred_images.len())
+		};
+		assert!(matches!(smeared.content, DeferredContent::Item(_)));
+		assert_eq!(drawn_beneath(beneath), [4]);
+
+		// So the mask holds neither the shadow's filter nor the smear's stand-in markup to read
+		let shadow_filter = svg.split(r#"filter="url(#effects-"#).nth(1).and_then(|rest| rest.split('"').next()).expect("the shadow is filtered");
+		assert!(!mask.contains(shadow_filter) && !mask.contains(&deferred_image::image_markers(smeared.id).0), "{mask}");
+		assert!(mask.contains(&deferred_image::image_markers(beneath.id).0), "{mask}");
+	}
+
+	#[test]
+	fn svg_blend_ifs_read_what_lies_beneath_as_displayed_and_as_later_blend_ifs_read_it() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// A white image the viewport draws through a canvas, then a black square and a red one over it, each hidden by Blend If where light tones lie beneath
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_end = 40.;
+		ranges.underlying.gray.falloff_end = 60.;
+		let square = |color: Color| {
+			let mut square = orange_square_item(&[], 1., 1.).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(5.)));
+			square.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))));
+			stamp_effect(&mut square, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+			square
+		};
+		let list: List<Graphic> = [
+			Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false)))),
+			Item::new_from_element(Graphic::VectorList(List::new_from_item(square(Color::BLACK)))),
+			Item::new_from_element(Graphic::VectorList(List::new_from_item(square(Color::RED)))),
+		]
+		.into_iter()
+		.collect();
+		let mut render = SvgRender::new();
+		list.render_svg(&mut render, &RenderParams::default());
+
+		// The black square reads the white image's pixels, which the GPU renders, rather than a stand-in for its canvas that would leave the square shown over white
+		let masks = blend_if_masks(&render.svg_defs);
+		let [black_beneath, red_beneath] = &render.deferred_images[..] else {
+			panic!("expected two images, got {}", render.deferred_images.len())
+		};
+		assert_eq!(drawn_beneath(black_beneath), [1]);
+		assert!(masks[0].contains(&deferred_image::image_markers(black_beneath.id).0) && !masks[0].contains("<rect"), "{}", masks[0]);
+
+		// The red square reads the white image and the black square, hidden by its own Blend If as the GPU draws it, matching what's displayed
+		assert_eq!(drawn_beneath(red_beneath), [2]);
+		assert!(masks[1].contains(&deferred_image::image_markers(red_beneath.id).0), "{}", masks[1]);
+	}
+
+	#[test]
+	fn blend_ifs_fade_a_solid_color_layer_by_its_one_weight() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.content.gray.range_start = 60.;
+		let mut red = Item::new_from_element(Color::RED);
+		stamp_effect(&mut red, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+
+		// Red's gray, level 77 (30.2%), lies just past halfway up the falloff to 60%
+		let mut render = SvgRender::new();
+		List::new_from_item(red).render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+		assert!(svg.contains(r#"fill-opacity="0.503""#), "{svg}");
+	}
+
+	/// An image of a 2 by 2 white raster placed by `transform`, with a background blur if `glass`.
+	fn white_image(transform: DAffine2, glass: bool) -> Item<Raster<CPU>> {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		let mut image = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::WHITE))).with_attribute(ATTR_TRANSFORM, transform);
+		if glass {
+			let blur = EffectOperation::BackgroundBlur {
+				radius: 2.,
+				box_blur: false,
+				gamma: false,
+			};
+			stamp_effect(&mut image, Effect::new(&blur));
+		}
+		image
+	}
+
+	#[test]
+	fn svg_masks_fading_a_background_blur_with_the_content_carry_out_the_effects_of_their_own_graphics() {
+		use graphic_types::{Effect, EffectOperation, MaskMode, stamp_effect};
+
+		// A white raster covering the glass, feathered by an effect of its own stamped where it's drawn
+		let placement = DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.));
+		let mut feathered = white_image(placement, false);
+		stamp_effect(&mut feathered, Effect::new(&EffectOperation::Feather { distance: 2. }));
+		feathered.set_attribute(ATTR_TRANSFORM, DAffine2::IDENTITY);
+		let mask = EffectOperation::Mask {
+			mask: Graphic::RasterCPU(Box::new(feathered)),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		};
+		let zero_blur = EffectOperation::Blur {
+			radius_mask: Graphic::default(),
+			radius: 0.,
+			box_blur: false,
+			gamma: false,
+		};
+
+		// Upright with a row changing nothing after the mask, so only the GPU's plan counts it as trailing, and stretched since stamping, measuring in a space of its own
+		let stretched = DAffine2::from_translation(DVec2::new(10., 5.)) * DAffine2::from_scale(DVec2::new(20., 10.));
+		for (case, operations, placed_since, fading_group) in [
+			("upright", vec![mask.clone(), zero_blur], None, r#"<g mask="url(#mask-"#),
+			("stretched", vec![mask], Some(stretched), r#"<g transform="matrix(2,0,0,1,10,5)" mask="url(#mask-"#),
+		] {
+			let mut glass = white_image(placement, true);
+			operations.iter().for_each(|operation| stamp_effect(&mut glass, Effect::new(operation)));
+			if let Some(placed_since) = placed_since {
+				glass.set_attribute(ATTR_TRANSFORM, placed_since);
+			}
+			let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+			images.push(glass);
+
+			let mut render = SvgRender::new();
+			images.render_svg(
+				&mut render,
+				&RenderParams {
+					for_export: true,
+					..Default::default()
+				},
+			);
+			let svg = render.svg.to_svg_string();
+
+			// The feather's map, which the GPU renders, is of the mask graphic and stands in the mask fading the copy with the content
+			let [map] = &render.effect_maps[..] else { panic!("{case}: {} maps", render.effect_maps.len()) };
+			let Graphic::RasterCPU(raster) = &map.content else { panic!("{case}: not the mask's map") };
+			let feathers = |effects: &Effects| effects.operations().any(|operation| matches!(operation, EffectOperation::Feather { .. }));
+			assert!(raster.attribute::<Effects>(ATTR_EFFECTS).is_some_and(feathers), "{case}");
+
+			let faded = element_markup(&svg, fading_group).unwrap_or_else(|| panic!("{case}: no group fades the copy with the content in {svg}"));
+			let mask_id = faded.split(r#"mask="url(#"#).nth(1).and_then(|rest| rest.split(')').next()).unwrap_or_default();
+			let fading_mask = element_markup(&render.svg_defs, &format!(r#"<mask id="{mask_id}""#)).unwrap_or_else(|| panic!("{case}: no mask {mask_id} in {}", render.svg_defs));
+			assert!(fading_mask.contains(&format!("<!--effect-map-{}-->", map.id)), "{case}: {fading_mask}");
+		}
+	}
+
+	/// The markup of the first element with an opening tag starting with `opening`, through its closing tag, so it holds just that element and those inside it.
+	fn element_markup<'a>(markup: &'a str, opening: &str) -> Option<&'a str> {
+		let start = markup.find(opening)?;
+		let name = opening.strip_prefix('<')?.split([' ', '/', '>']).next()?;
+		let (open, close) = (format!("<{name}"), format!("</{name}>"));
+
+		// Its closing tag is the one returning the nesting of tags of its name to none
+		let (mut depth, mut index) = (0, start);
+		while let Some(offset) = markup[index..].find('<') {
+			let tag_start = index + offset;
+			index = tag_start + markup[tag_start..].find('>')? + 1;
+			let tag = &markup[tag_start..index];
+
+			if tag == close {
+				depth -= 1;
+				if depth == 0 {
+					return Some(&markup[start..index]);
+				}
+			} else if tag.strip_prefix(&open).is_some_and(|rest| rest.starts_with([' ', '>'])) && !tag.ends_with("/>") {
+				depth += 1;
+			}
+		}
+		None
+	}
+
+	#[test]
+	fn svg_background_blurs_in_a_clipping_artboard_copy_in_its_own_space_and_clip() {
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true));
+		let mut artboards = List::new_from_element(Artboard::new(List::new_from_element(Graphic::RasterCPUList(images))));
+		artboards.set_attribute(ATTR_LOCATION, 0, DVec2::new(100., 50.));
+		artboards.set_attribute(ATTR_DIMENSIONS, 0, DVec2::splat(40.));
+		artboards.set_attribute(ATTR_CLIP, 0, true);
+
+		let mut render = SvgRender::new();
+		artboards.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The copies of the artboard's background and of the image in the group inside it lie in its translated space, clipped by it as the originals are
+		let clipped = svg.split(r#"<g clip-path="url(#artboard-"#).nth(1);
+		let copies = clipped.and_then(|rest| rest.split("</g>").next()).expect("the copies are clipped");
+		assert!(copies.matches(r##"<use href="#backdrop-"##).count() == 2 && !copies.contains("transform"), "{svg}");
+	}
+
+	#[test]
+	fn svg_background_blurs_within_a_clipping_base_copy_nothing_into_its_clip() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// A group of an image and glass over it clips an orange square, with a blur keeping the glass's background blur in the clip
+		let blur = EffectOperation::Blur {
+			radius_mask: Graphic::default(),
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		let mut glass = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true);
+		stamp_effect(&mut glass, Effect::new(&blur));
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(glass);
+		let clipped = Item::new_from_element(Graphic::VectorList(List::new_from_item(orange_square_item(&[], 1., 1.).with_attribute(ATTR_CLIPPING_MASK, true))));
+		let list: List<Graphic> = [Item::new_from_element(Graphic::RasterCPUList(images)), clipped].into_iter().collect();
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+
+		// The glass copies the image beneath it where the group is drawn, but not in the clip
+		let svg = render.svg.to_svg_string();
+		assert_eq!(svg.matches(r##"<use href="#backdrop-"##).count(), 1, "{svg}");
+		let clip = clip_def(&render);
+		assert!(clip.contains("filter=") && !clip.contains("backdrop-"), "{clip}");
+	}
+
+	#[test]
+	fn svg_background_blurs_measure_in_their_effect_space() {
+		// The glass is stretched twice as wide after its blur was stamped
+		let mut glass = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true);
+		glass.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::new(10., 5.)) * DAffine2::from_scale(DVec2::new(20., 10.)));
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(glass);
+
+		let mut render = SvgRender::new();
+		images.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The copy is blurred by the stamped radius within the stretched space, which the blurred group is then placed by
+		assert!(render.svg_defs.contains(r#"stdDeviation="2""#), "{}", render.svg_defs);
+		assert!(svg.contains(r#"<g transform="matrix(2,0,0,1,10,5)"><g mask="url(#backdrop-mask-"#), "{svg}");
+		assert!(svg.contains(r##"<g transform="matrix(0.5,0,0,1,-5,-5)"><use href="#backdrop-"##), "{svg}");
+	}
+
+	/// A 20 unit white image under `panes` panes of 10 unit glass, each a unit farther along the diagonal.
+	fn stacked_glass(panes: usize) -> List<Raster<CPU>> {
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		for index in 0..panes {
+			images.push(white_image(DAffine2::from_translation(DVec2::splat(index as f64)) * DAffine2::from_scale(DVec2::splat(10.)), true));
+		}
+		images
+	}
+
+	/// The SVG render of `graphic` for an export.
+	fn exported(graphic: &impl Render) -> SvgRender {
+		let mut render = SvgRender::new();
+		let render_params = RenderParams {
+			for_export: true,
+			..Default::default()
+		};
+		graphic.render_svg(&mut render, &render_params);
+		render
+	}
+
+	/// How many items of each content drawn beneath it the image of what lies beneath content holds, in order.
+	fn drawn_beneath(image: &DeferredImage) -> Vec<usize> {
+		match &image.content {
+			DeferredContent::Beneath { drawn, .. } => drawn.iter().map(|drawn| drawn.count).collect(),
+			DeferredContent::Item(_) => panic!("expected an image of what lies beneath"),
+		}
+	}
+
+	/// The outline in the document cutting what an image of what lies beneath content holds, if any does.
+	fn clip_outline_beneath(image: &DeferredImage) -> Option<&BezPath> {
+		match &image.content {
+			DeferredContent::Beneath { clip, .. } => clip.as_ref(),
+			DeferredContent::Item(_) => panic!("expected an image of what lies beneath"),
+		}
+	}
+
+	/// The bounds in the document of the outline cutting what an image of what lies beneath content holds, if any does.
+	fn clip_beneath(image: &DeferredImage) -> Option<[DVec2; 2]> {
+		let bounds = clip_outline_beneath(image)?.bounding_box();
+		Some([DVec2::new(bounds.x0, bounds.y0), DVec2::new(bounds.x1, bounds.y1)])
+	}
+
+	/// Whether the outline cutting what an image of what lies beneath content holds covers the `point`, filled by the nonzero rule.
+	fn clip_beneath_covers(image: &DeferredImage, point: kurbo::Point) -> bool {
+		clip_outline_beneath(image).is_some_and(|outline| svg_backdrop::closed_subpaths(outline).winding(point) != 0)
+	}
+
+	/// The attributes of the innermost group open around the markers of the deferred `image` in the `svg`.
+	fn group_around_image<'a>(svg: &'a str, image: &DeferredImage) -> &'a str {
+		let (opening, _) = deferred_image::image_markers(image.id);
+		let position = svg.find(&opening).unwrap_or_else(|| panic!("no markers of the image in {svg}"));
+		svg[..position].rsplit("<g ").next().unwrap_or_default()
+	}
+
+	#[test]
+	fn svg_background_blurs_over_no_other_copy_what_lies_beneath_as_markup() {
+		let render = exported(&stacked_glass(1));
+		let svg = render.svg.to_svg_string();
+
+		// The lone pane copies the image beneath it in markup, leaving nothing for the GPU to render
+		assert_eq!(svg.matches(r##"<use href="#backdrop-"##).count(), 1, "{svg}");
+		assert!(render.deferred_images.is_empty() && !deferred_image::holds_image_markers(&svg), "{svg}");
+	}
+
+	#[test]
+	fn svg_background_blurs_over_others_blur_an_image_of_what_lies_beneath_rather_than_nested_copies() {
+		for panes in [2, 3, 5] {
+			let render = exported(&stacked_glass(panes));
+			let svg = render.svg.to_svg_string();
+
+			// Only the lowest pane copies what lies beneath it in markup, since a copy for any pane above would hold that copy
+			assert_eq!(svg.matches(r##"<use href="#backdrop-"##).count(), 1, "{panes} panes: {svg}");
+			assert_eq!(render.deferred_images.len(), panes - 1, "{panes} panes");
+
+			// Every pane above blurs an image of the image and the panes beneath it, which covers the blur's region, the pane's square grown by three radii
+			for (index, image) in render.deferred_images.iter().enumerate() {
+				assert_eq!(drawn_beneath(image), [index + 2], "{panes} panes");
+				assert!(group_around_image(&svg, image).starts_with(r#"filter="url(#background-blur-"#), "{panes} panes: {svg}");
+
+				let corner = index as f64 + 1.;
+				assert_eq!(image.bounds, [DVec2::splat(corner - 6.), DVec2::splat(corner + 16.)], "{panes} panes");
+				assert_eq!(image.margin, 6., "{panes} panes");
+			}
+
+			// So none reads nothing, and the GPU renders each offscreen
+			assert_eq!(render.svg_defs.matches("<feGaussianBlur").count(), panes, "{panes} panes: {}", render.svg_defs);
+			assert_eq!(svg.matches(r#"style="isolation: isolate""#).count(), panes, "{panes} panes: {svg}");
+		}
+	}
+
+	#[test]
+	fn svg_glass_reading_nothing_beneath_it_still_isolates_what_it_holds() {
+		let glass = white_image(DAffine2::from_scale(DVec2::splat(10.)), true);
+		let render = exported(&List::new_from_item(glass));
+		let svg = render.svg.to_svg_string();
+
+		// The glass drawn first copies nothing, but the GPU still renders it offscreen as it does glass over something
+		assert!(!svg.contains("backdrop-") && render.deferred_images.is_empty(), "{svg}");
+		assert_eq!(svg.matches(r#"style="isolation: isolate""#).count(), 1, "{svg}");
+	}
+
+	#[test]
+	fn svg_background_blurs_over_a_group_holding_a_copy_blur_an_image_of_the_group() {
+		// A faded group of an image and glass, then glass over the group
+		let mut inside = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(10.)), false));
+		inside.push(white_image(DAffine2::from_translation(DVec2::splat(2.)) * DAffine2::from_scale(DVec2::splat(5.)), true));
+		let group = Item::new_from_element(Graphic::RasterCPUList(inside)).with_attribute(ATTR_OPACITY, 0.5_f64);
+		let glass = white_image(DAffine2::from_translation(DVec2::splat(4.)) * DAffine2::from_scale(DVec2::splat(10.)), true);
+		let list: List<Graphic> = [group, Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(glass)))].into_iter().collect();
+
+		let render = exported(&list);
+		let svg = render.svg.to_svg_string();
+
+		// The glass inside copies what the group drew beneath it, so the glass over the group, whose backdrop holds that copy, blurs an image of the group
+		assert_eq!(svg.matches(r##"<use href="#backdrop-"##).count(), 1, "{svg}");
+		let [image] = &render.deferred_images[..] else {
+			panic!("expected one image, got {}", render.deferred_images.len())
+		};
+		assert_eq!(drawn_beneath(image), [1]);
+	}
+
+	#[test]
+	fn svg_background_blur_images_in_artboards_hold_their_backgrounds() {
+		for clip in [false, true] {
+			let mut artboards = List::new_from_element(Artboard::new(List::new_from_element(Graphic::RasterCPUList(stacked_glass(2)))));
+			artboards.set_attribute(ATTR_LOCATION, 0, DVec2::new(100., 50.));
+			artboards.set_attribute(ATTR_DIMENSIONS, 0, DVec2::splat(40.));
+			artboards.set_attribute(ATTR_CLIP, 0, clip);
+
+			let render = exported(&artboards);
+			let svg = render.svg.to_svg_string();
+
+			// Beneath the upper pane lie the artboard without its content, then the image and lower pane inside it
+			let [image] = &render.deferred_images[..] else {
+				panic!("clip {clip}: expected one image, got {}", render.deferred_images.len())
+			};
+			assert_eq!(drawn_beneath(image), [1, 2], "clip {clip}");
+			assert_eq!(image.user_to_document, DAffine2::from_translation(DVec2::new(100., 50.)), "clip {clip}");
+
+			// A clipping artboard cuts its image, and what the image holds, as it clips copies
+			let around = group_around_image(&svg, image);
+			let expected = if clip { r#"clip-path="url(#artboard-"# } else { r#"filter="url(#background-blur-"# };
+			assert!(around.starts_with(expected), "clip {clip}: {svg}");
+			let expected_clip = clip.then_some([DVec2::new(100., 50.), DVec2::new(140., 90.)]);
+			assert_eq!(clip_beneath(image), expected_clip, "clip {clip}");
+		}
+	}
+
+	#[test]
+	fn svg_background_blur_images_inside_a_clipping_mask_are_cut_by_its_outline() {
+		// A square clipping a group of an image and two panes of glass
+		let base = Vector::item_from_bezpath(&kurbo::Rect::new(0., 0., 8., 8.).to_path(0.1)).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(3.)));
+
+		// The upper pane's image holds what lies beneath it cut by the square, as the copy for the lower pane is cut by its clip path
+		let image = image_beneath_clipped_glass(List::new_from_item(base));
+		assert_eq!(clip_beneath(&image), Some([DVec2::splat(3.), DVec2::splat(11.)]));
+	}
+
+	/// The image of what lies beneath the upper of two panes of glass over an image, in a group the `base` vectors clip.
+	fn image_beneath_clipped_glass(base: List<Vector>) -> DeferredImage {
+		let group = Item::new_from_element(Graphic::RasterCPUList(stacked_glass(2))).with_attribute(ATTR_CLIPPING_MASK, true);
+		let list: List<Graphic> = [Item::new_from_element(Graphic::VectorList(base)), Item::new_from_element(Graphic::Graphic(Box::new(group)))]
+			.into_iter()
+			.collect();
+
+		let render = exported(&list);
+		let [image] = &render.deferred_images[..] else {
+			panic!("expected one image, got {}", render.deferred_images.len())
+		};
+		image.clone()
+	}
+
+	/// A vector of linear `paths` through the `points` they index, each path a run of segments, closed by ending where it starts.
+	fn vector_of_paths(points: &[(f64, f64)], paths: &[&[u32]]) -> Item<Vector> {
+		use core_types::list::{ATTR_CURVE_TYPE, ATTR_ID};
+		use graphic_types::vector_types::vector::{CurveType, PointId, SegmentId};
+
+		let mut vector = Vector::default();
+		let mut point_id = PointId::ZERO;
+		for (index, &(x, y)) in points.iter().enumerate() {
+			vector.0.push(Item::new_from_element(DVec2::new(x, y)));
+			vector.0.set_attribute(ATTR_ID, index, point_id.next_id());
+		}
+
+		let mut path_list = List::new();
+		let mut segment_id = SegmentId::ZERO;
+		for references in paths {
+			let mut path = Path::from_references(references.iter().copied());
+			for span in 0..references.len() - 1 {
+				path.0.set_attribute(ATTR_ID, span, segment_id.next_id());
+			}
+			path_list.push(Item::new_from_element(path).with_attribute(ATTR_CURVE_TYPE, CurveType::Linear));
+		}
+		Item::new_from_element(vector).with_attribute(ATTR_PATHS, path_list)
+	}
+
+	#[test]
+	fn svg_background_blur_images_inside_a_branching_clipping_mask_are_cut_by_the_faces_it_fills() {
+		// A diamond in a 10 unit square, its twelve walls separate segments branching at every point, so SVG fills its five faces
+		let corners_and_midpoints = [(0., 0.), (10., 0.), (10., 10.), (0., 10.), (5., 0.), (10., 5.), (5., 10.), (0., 5.)];
+		let walls: [&[u32]; 12] = [&[0, 4], &[1, 4], &[1, 5], &[2, 5], &[2, 6], &[3, 6], &[3, 7], &[0, 7], &[4, 5], &[5, 6], &[6, 7], &[4, 7]];
+		let mesh = vector_of_paths(&corners_and_midpoints, &walls).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(3.)));
+		assert!(ItemRef::Item(&mesh).fills_faces());
+		let image = image_beneath_clipped_glass(List::new_from_item(mesh.clone()));
+
+		// The shapes cover what the faces cover, the whole square, rather than nothing as the wall segments enclose, sampled off every wall
+		let faces = ItemRef::Item(&mesh).faces();
+		let placement = Affine::translate((3., 3.));
+		for index in 0..56 * 56 {
+			let point = kurbo::Point::new((index % 56) as f64 * 0.25 + 0.1, (index / 56) as f64 * 0.25 + 0.2);
+			let in_faces = faces.iter().any(|face| (placement * face).winding(point) != 0);
+			assert_eq!(clip_beneath_covers(&image, point), in_faces, "at {point:?}");
+			assert_eq!(in_faces, (3. ..13.).contains(&point.x) && (3. ..13.).contains(&point.y), "at {point:?}");
+		}
+	}
+
+	#[test]
+	fn svg_background_blur_images_inside_a_clipping_mask_keep_every_shape_it_fills_whatever_their_windings() {
+		// Two triangles from the origin, crossing as one loop through their shared corners, a spur making the vector branch, and a rectangle inside the lower lobe
+		let points = [(0., 0.), (10., 10.), (0., 10.), (6., 0.), (0., -2.), (2., 0.5), (4., 0.5), (4., 1.5), (2., 1.5)];
+		let vector = vector_of_paths(&points, &[&[0, 1, 2], &[0, 3, 2], &[0, 4], &[5, 6, 7, 8, 5]]);
+		assert!(ItemRef::Item(&vector).fills_faces());
+		let image = image_beneath_clipped_glass(List::new_from_item(vector.clone()));
+
+		// Within the rectangle, the faces' windings cancel, so one path joining them would leave it out, though SVG fills each face apart and covers it
+		let middle = kurbo::Point::new(3., 1.);
+		let faces = ItemRef::Item(&vector).faces();
+		assert_eq!(faces.iter().map(|face| face.winding(middle)).sum::<i32>(), 0, "the faces cancel within the rectangle");
+		assert!(faces.iter().any(|face| face.winding(middle) != 0), "a face covers the rectangle");
+
+		// The outline unites the shapes, covering the rectangle, both lobes where the triangles cross, and the triangles' contours, but nothing past them
+		for (x, y) in [(3., 1.), (5., 0.5), (3., 8.), (1., 5.)] {
+			assert!(clip_beneath_covers(&image, kurbo::Point::new(x, y)), "({x}, {y}) is covered");
+		}
+		for (x, y) in [(8., 3.), (9., 1.), (-1., 5.)] {
+			assert!(!clip_beneath_covers(&image, kurbo::Point::new(x, y)), "({x}, {y}) is past every shape");
+		}
+	}
+
+	#[test]
+	fn svg_background_blur_images_inside_a_clipping_mask_of_coincident_shapes_are_cut_by_one_of_them() {
+		// Two coincident stripes half a unit wide, which unite into one
+		let stripe = || Vector::item_from_bezpath(&kurbo::Rect::new(3., 3., 3.5, 11.).to_path(0.1));
+		let image = image_beneath_clipped_glass([stripe(), stripe()].into_iter().collect());
+
+		let outline = clip_outline_beneath(&image).expect("the stripes cut the image");
+		assert!((outline.area().abs() - 4.).abs() < 1e-6, "the outline spans one stripe's area, not {}", outline.area());
+		assert!(clip_beneath_covers(&image, kurbo::Point::new(3.25, 7.)));
+	}
+
+	#[test]
+	fn svg_background_blurs_where_no_image_can_replace_markup_leave_the_copies_beneath_out_of_theirs() {
+		const PANES: usize = 20;
+		let mut render = SvgRender::new();
+		let thumbnail = RenderParams {
+			thumbnail: true,
+			..Default::default()
+		};
+		stacked_glass(PANES).render_svg(&mut render, &thumbnail);
+		let svg = render.svg.to_svg_string();
+
+		// Nothing replaces a thumbnail's markup with images, so only the lowest pane references a copy, and every pane shows what lies beneath it blurred
+		assert!(render.deferred_images.is_empty(), "{svg}");
+		assert_eq!(svg.matches(r##"<use href="#backdrop-"##).count(), 1, "{svg}");
+		assert_eq!(render.svg_defs.matches("<feGaussianBlur").count(), PANES, "{}", render.svg_defs);
+		assert_eq!(svg.matches(r#"<g mask="url(#backdrop-mask-"#).count(), PANES, "{svg}");
+
+		// Each copy above holds the image and the panes beneath, but no copy of theirs, so it grows with the panes beneath it rather than doubling
+		let blurred: Vec<&str> = (svg.match_indices(r#"<g filter="url(#background-blur-"#))
+			.filter_map(|(start, _)| element_markup(&svg[start..], r#"<g filter="url(#background-blur-"#))
+			.collect();
+		assert_eq!(blurred.len(), PANES, "{svg}");
+		for (index, copy) in blurred.iter().enumerate().skip(1) {
+			let inside = copy.split_once('>').map_or("", |(_, inside)| inside);
+			assert!(
+				inside.contains("<image") && !inside.contains("background-blur-") && !inside.contains("backdrop-mask-"),
+				"pane {index}: {copy}"
+			);
+			assert!(copy.len() <= (index + 1) * blurred[1].len(), "pane {index} copies {} bytes against {}", copy.len(), blurred[1].len());
+		}
+	}
+
+	#[test]
+	fn svg_background_blurs_in_the_viewport_copy_the_canvases_beneath_as_markup() {
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true));
+
+		let mut render = SvgRender::new();
+		images.render_svg(&mut render, &RenderParams::default());
+		let svg = render.svg.to_svg_string();
+
+		// A `<use>` copy would leave out the canvas standing in for the image beneath, so its markup is repeated, once more for the copy
+		assert!(!svg.contains("<use"), "{svg}");
+		assert_eq!(svg.matches("data-canvas-placeholder").count(), 3, "{svg}");
+	}
+
+	#[test]
+	fn svg_content_with_only_a_background_blur_isolates_what_it_holds() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// An image, then a group with a background blur holding an image and glass of its own
+		let mut inside = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(10.)), false));
+		inside.push(white_image(DAffine2::from_translation(DVec2::splat(2.)) * DAffine2::from_scale(DVec2::splat(5.)), true));
+		let mut group = Item::new_from_element(Graphic::RasterCPUList(inside));
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut group, Effect::new(&blur));
+		let beneath = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		let mut list = List::new_from_element(Graphic::RasterCPUList(beneath));
+		list.push(group);
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The group takes no filter, so it isolates its content itself, as the GPU's offscreen render of it does
+		let isolated = svg.find(r#"<g style="isolation: isolate">"#).expect("the group isolates its content");
+
+		// So the glass inside copies only the image the group drew before it, which is wrapped inside the group
+		let copied: Vec<&str> = svg.split(r##"<use href="#"##).skip(1).filter_map(|rest| rest.split('"').next()).collect();
+		assert_eq!(copied.len(), 2, "{svg}");
+		let wrapped = |id: &str| svg.find(&format!(r#"<g id="{id}">"#)).expect("the copied content is wrapped");
+		assert!(wrapped(copied[0]) < isolated && isolated < wrapped(copied[1]), "{svg}");
+	}
+
+	/// For each filter in the `defs`, how many Gaussian blurs it holds and how many a browser runs, since it redoes a primitive's result for every primitive reading it.
+	fn gaussian_blurs_in_filters(defs: &str) -> Vec<(usize, usize)> {
+		let filters = defs.split("<filter ").skip(1).map(|filter| filter.split("</filter>").next().unwrap_or_default());
+		filters
+			.map(|filter| {
+				// Each primitive at the filter's top level: whether it's a Gaussian blur, its result, and the results it and its children read
+				let mut primitives: Vec<(bool, String, Vec<String>)> = Vec::new();
+				let mut depth = 0_i32;
+				for tag in filter.split('<').skip(1).map(|tag| tag.split('>').next().unwrap_or_default()) {
+					if tag.starts_with('/') {
+						depth -= 1;
+						continue;
+					}
+					let attribute = |name: &str| tag.split(&format!(r#" {name}=""#)).nth(1).and_then(|rest| rest.split('"').next()).map(str::to_string);
+					let reads = ["in", "in2"].into_iter().filter_map(attribute);
+					match (depth, primitives.last_mut()) {
+						(0, _) => primitives.push((tag.starts_with("feGaussianBlur"), attribute("result").unwrap_or_default(), reads.collect())),
+						(_, Some((_, _, read))) => read.extend(reads),
+						_ => {}
+					}
+					if !tag.ends_with('/') && !tag.starts_with('!') {
+						depth += 1;
+					}
+				}
+
+				// A result runs its own blur and those of everything it reads, each time it's read
+				let mut blurs_run: HashMap<String, usize> = HashMap::new();
+				for (gaussian, result, reads) in &primitives {
+					let read = reads.iter().map(|read| blurs_run.get(read).copied().unwrap_or_default()).sum::<usize>();
+					blurs_run.insert(result.clone(), *gaussian as usize + read);
+				}
+				let held = primitives.iter().filter(|(gaussian, _, _)| *gaussian).count();
+				(held, primitives.last().and_then(|(_, result, _)| blurs_run.get(result).copied()).unwrap_or_default())
+			})
+			.collect()
+	}
+
+	#[test]
+	fn svg_background_blurs_before_chained_masked_radius_blurs_copy_what_lies_beneath_without_multiplying_their_work() {
+		use graphic_types::{Effect, EffectOperation, MaskMode, stamp_effect};
+
+		// Glass with a mask after its background blur, then three masked radius blurs
+		let mask = EffectOperation::Mask {
+			mask: Graphic::RasterCPU(Box::new(white_image(DAffine2::from_scale(DVec2::splat(10.)), false))),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		};
+		let masked_radius_blur = EffectOperation::Blur {
+			radius_mask: Graphic::from(Color::WHITE),
+			radius: 8.,
+			box_blur: false,
+			gamma: false,
+		};
+		let mut glass = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), true);
+		stamp_effect(&mut glass, Effect::new(&mask));
+		(0..3).for_each(|_| stamp_effect(&mut glass, Effect::new(&masked_radius_blur)));
+
+		// Each masked radius blur starts a filter of its own, reading a fresh source
+		let effects = glass.attribute::<Effects>(ATTR_EFFECTS).expect("the glass has effects");
+		assert_eq!(svg_runs(effects).into_iter().map(|(_, rows)| rows).collect::<Vec<_>>(), [0..2, 2..3, 3..4, 4..5]);
+
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(glass);
+		let mut render = SvgRender::new();
+		images.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// So a browser runs each Gaussian blur once, rather than once for each level of every blur before it
+		let blurs = gaussian_blurs_in_filters(&render.svg_defs);
+		assert_eq!(blurs.iter().filter(|(held, _)| *held > 1).count(), 3, "{blurs:?}");
+		assert!(blurs.iter().all(|(held, run)| run == held), "{blurs:?}");
+
+		// The last filter still draws what lies beneath, cut to the glass before its effects and by its mask, as the GPU cuts it by the run's starting content and masks
+		assert!(svg.contains(r##"<use href="#backdrop-"##) && svg.contains(r#"<g mask="url(#mask-"#), "{svg}");
+		let cut = render.svg_defs.split(r#"<mask id="backdrop-mask-"#).nth(1).and_then(|rest| rest.split("</mask>").next());
+		assert!(cut.is_some_and(|cut| cut.contains("<image") && !cut.contains("filter=")), "{}", render.svg_defs);
+	}
+
+	#[test]
+	fn svg_layers_after_a_masked_radius_blur_know_of_the_background_blur_before_it() {
+		use graphic_types::EffectOperation;
+
+		// Half-filled glass with a multiplying inner shadow after two masked radius blurs
+		let background_blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		let masked_radius_blur = EffectOperation::Blur {
+			radius_mask: Graphic::from(Color::WHITE),
+			radius: 8.,
+			box_blur: false,
+			gamma: false,
+		};
+		let inner_shadow = EffectOperation::InnerShadow {
+			color: Color::RED,
+			blend_mode: BlendMode::Multiply,
+			angle: 180.,
+			distance: 3.,
+			choke: 0.,
+			size: 0.,
+			contour: Default::default(),
+		};
+		let operations = [background_blur, masked_radius_blur.clone(), masked_radius_blur, inner_shadow];
+
+		// What lies beneath covers the content's layer, so the GPU draws the shadow's part through the fill over the content
+		let planned = EffectLayers::plan(&Effects::from_operations(operations.clone()), BlendMode::Normal, 0.5, true);
+		let over = |part: &LayerPart| matches!(part, LayerPart::Piece(piece) if piece.place == PiecePlace::Through { over: true });
+		let layers_over = |content_layer: usize| planned.layers[content_layer + 1..].iter().any(|layer| layer.parts.iter().any(over));
+		assert!(planned.content_layer().is_some_and(layers_over), "{planned:?}");
+
+		// SVG draws that part in the layer after the content's too, from the last filter, which the blurs split off from the background blur
+		let beneath = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		let mut list = List::new_from_element(Graphic::RasterCPUList(beneath));
+		list.push(Item::new_from_element(Graphic::VectorList(orange_square(&operations, 0.5, 1.))));
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+		let content = svg.find(r#"<g id="effects-content-"#).expect("the content is referenced by another layer");
+		let copy = svg.find(r##"<use href="#effects-content-"##).expect("another layer copies the content");
+		assert!(svg.contains(r##"<use href="#backdrop-"##) && content < copy, "{svg}");
+	}
+
+	#[test]
+	fn svg_layers_in_the_viewport_copy_content_holding_deferred_content_as_markup() {
+		use graphic_types::EffectOperation;
+
+		// A group with a shadow in a layer of its own, holding a square with a twirl, which SVG defers to an image
+		let mut red_shadow = drop_shadow(180., 3., 0.);
+		if let EffectOperation::DropShadow { color, .. } = &mut red_shadow {
+			*color = Color::RED;
+		}
+		let twirl = EffectOperation::Twirl {
+			angle: 90.,
+			transform: DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)),
+		};
+		let mut group = Item::new_from_element(Graphic::VectorList(orange_square(&[twirl], 1., 1.)));
+		group.set_attribute(ATTR_EFFECTS, Effects::from_operations([red_shadow]));
+		let list = List::new_from_item(group);
+		let svg = |render_params: &RenderParams| {
+			let mut render = SvgRender::new();
+			list.render_svg(&mut render, render_params);
+			render.svg.to_svg_string()
+		};
+
+		// In the viewport, the deferred image draws to a canvas, which a `<use>` copy would leave out, so each layer holds the markup standing in for it
+		let in_viewport = svg(&RenderParams::default());
+		assert!(!in_viewport.contains("<use") && in_viewport.matches("<!--deferred-image-").count() == 2, "{in_viewport}");
+
+		// An export embeds the image, which a `<use>` copy draws
+		let export = svg(&RenderParams {
+			for_export: true,
+			..Default::default()
+		});
+		assert!(export.contains(r##"<use href="#effects-content-"##) && export.matches("<!--deferred-image-").count() == 1, "{export}");
+	}
+
+	#[test]
+	fn svg_endless_content_reads_nothing_beneath_it() {
+		use graphic_types::{Effect, EffectOperation, MaskMode, stamp_effect};
+
+		// A translucent color given edges by a leading mask, with a background blur, over an image
+		let mask = EffectOperation::Mask {
+			mask: Graphic::RasterCPU(Box::new(white_image(DAffine2::from_scale(DVec2::splat(10.)), false))),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		};
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		let mut color = Item::new_from_element(Color::WHITE.with_alpha(0.5));
+		[mask, blur].iter().for_each(|operation| stamp_effect(&mut color, Effect::new(operation)));
+		let beneath = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		let mut list = List::new_from_element(Graphic::RasterCPUList(beneath));
+		list.push(Item::new_from_element(Graphic::ColorList(List::new_from_item(color))));
+
+		let mut render = SvgRender::new();
+		list.render_svg(
+			&mut render,
+			&RenderParams {
+				for_export: true,
+				..Default::default()
+			},
+		);
+		let svg = render.svg.to_svg_string();
+
+		// The color is still masked, but copies nothing, as the GPU's effects group without bounds reads nothing
+		assert!(svg.contains("<polyline") && svg.contains("mask="), "{svg}");
+		assert!(!svg.contains("backdrop-") && !render.svg_defs.contains("background-blur-"), "{svg}\n{}", render.svg_defs);
+	}
+
+	#[test]
+	fn svg_background_blurs_too_slight_for_the_screen_leave_their_copy_sharp() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// Glass with a blur of a two-hundredth of a unit
+		let mut glass = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), false);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 0.005,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(glass);
+		let defs = |canvas_image_scale: f64| {
+			let mut render = SvgRender::new();
+			let render_params = RenderParams {
+				for_export: true,
+				canvas_image_scale,
+				..Default::default()
+			};
+			images.render_svg(&mut render, &render_params);
+			assert!(render.svg.to_svg_string().contains(r##"<use href="#backdrop-"##));
+			render.svg_defs
+		};
+
+		// It spans too little of a screen pixel to show until the screen's scale magnifies it past a hundredth of one, as the GPU judges it
+		assert!(!defs(1.).contains("feGaussianBlur"), "{}", defs(1.));
+		assert!(defs(4.).contains(r#"<feGaussianBlur stdDeviation="0.005""#), "{}", defs(4.));
+	}
+
+	#[test]
+	fn background_blurs_in_a_run_within_another_render_nothing_beneath_them() {
+		use crate::vello_scene_builder::{EffectsRenderer, SceneImage};
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		/// Draws each effects group's content into a scene of its own, counting the renders of what lies beneath that are asked of it.
+		struct CountsBackdrops(usize);
+		impl EffectsRenderer for CountsBackdrops {
+			fn renders_effects(&self) -> bool {
+				true
+			}
+
+			fn render_effects(
+				&mut self,
+				size: glam::UVec2,
+				view: kurbo::Affine,
+				_: &Effects,
+				_: &EffectLayers,
+				_: f32,
+				_: f32,
+				_: DAffine2,
+				_: Option<graphic_types::resampling::EffectFrame>,
+				_: Option<(&wgpu::Texture, kurbo::Affine)>,
+				_: Option<graphic_types::effects::EffectCapture>,
+				_: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
+				draw: &mut dyn FnMut(&mut VelloSceneBuilder),
+			) -> Vec<(wgpu::Texture, BlendMode)> {
+				let mut scene = VelloSceneBuilder::new(size.x as u16, size.y as u16, view, 4096).with_effects_renderer(self);
+				draw(&mut scene);
+				Vec::new()
+			}
+
+			fn render_backdrop(&mut self, _: &vello_gpu::Scene, _: &[SceneImage], _: u32) -> Option<wgpu::Texture> {
+				self.0 += 1;
+				None
+			}
+		}
+		let backdrops_rendered = |item: Item<Vector>| {
+			let mut renderer = CountsBackdrops(0);
+			let mut scene = VelloSceneBuilder::new(64, 64, kurbo::Affine::IDENTITY, 4096).with_effects_renderer(&mut renderer);
+			List::new_from_item(item).render_to_vello(&mut scene, DAffine2::IDENTITY, &RenderParams::default());
+			drop(scene);
+			renderer.0
+		};
+
+		// Glass alone asks for what lies beneath it
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		let glass = orange_square_item(std::slice::from_ref(&blur), 0., 1.);
+		assert_eq!(backdrops_rendered(glass.clone()), 1);
+
+		// Scaled before a shadow is stamped, the blur's run is drawn into the content of the shadow's, where nothing lies beneath it to render
+		let mut scaled = glass;
+		scaled.set_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(2.)));
+		stamp_effect(&mut scaled, Effect::new(&drop_shadow(180., 3., 0.)));
+		assert_eq!(backdrops_rendered(scaled), 0);
 	}
 
 	#[test]
@@ -8088,7 +10281,7 @@ mod tests {
 		assert!(svg[start..end].contains("<image"), "{svg}");
 		assert_eq!(deferred.bounds, [DVec2::splat(-4.), DVec2::splat(14.)]);
 		assert_eq!(deferred.opacity, 0.5);
-		assert!(matches!(&deferred.content, Graphic::RasterCPU(content) if content.attribute::<f64>(ATTR_OPACITY).is_none()));
+		assert!(matches!(&deferred.content, DeferredContent::Item(Graphic::RasterCPU(content)) if content.attribute::<f64>(ATTR_OPACITY).is_none()));
 
 		// In a view of the document's first 100 units, the image spans the part of the reach in it, replacing the markup
 		let layout = deferred.layout(DAffine2::IDENTITY, DVec2::splat(100.), 8192).unwrap();
@@ -9027,6 +11220,86 @@ mod tests {
 			gamma: false,
 		};
 		assert_eq!(rows_of(vec![blur(2.), masked_box_blur]).len(), 1);
+
+		// Nor does a Gaussian after a Blend If fading the content, which takes its results as maps too, though one before the Blend If still splits
+		let mut hides_darks = BlendIfRanges::default();
+		hides_darks.content.gray.range_start = 50.;
+		let blend_if = EffectOperation::BlendIf(Box::new(hides_darks));
+		assert_eq!(rows_of(vec![blend_if.clone(), masked_radius_blur(8.), masked_radius_blur(8.)]).len(), 1);
+		assert_eq!(rows_of(vec![blur(2.), masked_radius_blur(8.), blend_if, masked_radius_blur(8.)]), [0..1, 1..4]);
+
+		// A Blend If reading only what lies beneath leaves the content unfaded, so the blur after it still starts afresh
+		let mut beneath = BlendIfRanges::default();
+		beneath.underlying.gray.range_start = 50.;
+		assert_eq!(rows_of(vec![EffectOperation::BlendIf(Box::new(beneath)), masked_radius_blur(8.)]), [0..1, 1..2]);
+	}
+
+	#[test]
+	fn svg_masked_radius_blurs_after_a_blend_if_fading_the_content_take_both_results_as_maps() {
+		use graphic_types::EffectOperation;
+
+		// Hidden by a Blend If, blurred by a radius mask, then painted red, which reads the full-strength result to paint within
+		let mut hides_darks = BlendIfRanges::default();
+		hides_darks.content.gray.range_start = 50.;
+		let red = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+			color: Color::RED,
+			blend_mode: BlendMode::Normal,
+			opacity: 100.,
+		});
+		let effects = Effects::from_operations([
+			EffectOperation::BlendIf(Box::new(hides_darks)),
+			EffectOperation::Blur {
+				radius_mask: Graphic::from(Color::WHITE),
+				radius: 8.,
+				box_blur: false,
+				gamma: false,
+			},
+			red,
+		]);
+
+		// The faded and full-strength results come from planes 2 and 1, past the radius mask's luminance on plane 0, with no levels blurred in the filter
+		let mut defs = String::new();
+		let filters = write_filters(&mut defs, &effects, 1., [DVec2::ZERO, DVec2::splat(10.)], 0, &[String::new()]);
+		let captures: Vec<EffectCapture> = filters.iter().flat_map(|filter| filter.maps.iter().map(|map| map.capture)).collect();
+		assert_eq!(captures, [EffectCapture { index: 1, plane: 2 }, EffectCapture { index: 1, plane: 1 }], "{defs}");
+		assert!(!defs.contains("feGaussianBlur"), "{defs}");
+	}
+
+	#[test]
+	fn paints_fade_by_the_blend_ifs_stamped_on_them_where_they_read_their_colors() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// Shown only where the gray is at least half
+		let mut hides_darks = BlendIfRanges::default();
+		hides_darks.content.gray.falloff_start = 50.;
+		hides_darks.content.gray.range_start = 50.;
+		let blend_if = || Effect::new(&EffectOperation::BlendIf(Box::new(hides_darks)));
+		let invert = || Effect::new(&EffectOperation::Adjustment(Adjustment::Invert));
+
+		// Black is hidden, unless inverted before the Blend If reads it
+		let mut hidden = Item::new_from_element(Color::BLACK);
+		stamp_effect(&mut hidden, blend_if());
+		assert_eq!(faded_paint_color(ItemRef::Item(&hidden), false).map(|color| color.a()), Some(0.));
+		let mut inverted = Item::new_from_element(Color::BLACK);
+		stamp_effect(&mut inverted, invert());
+		stamp_effect(&mut inverted, blend_if());
+		assert_eq!(faded_paint_color(ItemRef::Item(&inverted), false), Some(Color::WHITE));
+
+		// A gradient's dark start is hidden and its light end shown
+		let mut gradient = Item::new_from_element(Gradient::from(vec![Color::BLACK, Color::WHITE]));
+		stamp_effect(&mut gradient, blend_if());
+		let (ramp, settings) = painted_gradient(ItemRef::Item(&gradient)).expect("the Blend If fades the ramp");
+		let close = |actual: Color, expected: Color| (actual.to_vec4() - expected.to_vec4()).abs().max_element() < 1e-6;
+		assert!(ramp.evaluate(0., settings).a() < 1e-6, "the start is hidden");
+		assert!(close(ramp.evaluate(1., settings), Color::WHITE), "the end shows");
+
+		// So a vector filled with the hidden black draws nothing
+		let mut square = Vector::item_from_bezpath(&kurbo::Rect::new(0., 0., 10., 10.).to_path(0.01));
+		square.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::Color(hidden)));
+		let mut render = SvgRender::new();
+		List::new_from_item(square).render_svg(&mut render, &RenderParams::default());
+		let svg = render.svg.to_svg_string();
+		assert!(svg.contains(r##"fill="#000000" fill-opacity="0""##), "{svg}");
 	}
 
 	#[test]
@@ -9191,5 +11464,519 @@ mod tests {
 			min.cmple(DVec2::splat(5. - corner)).all() && max.cmpge(DVec2::splat(5. + corner)).all(),
 			"the bounds {min} to {max} cut off the square's corners"
 		);
+	}
+
+	/// A 2 by 2 raster of a dark orange placed by `transform`, blending by `blend_mode`.
+	fn blended_image(transform: DAffine2, blend_mode: BlendMode) -> Item<Raster<CPU>> {
+		use graphic_types::raster_types::Image;
+
+		let color = Color::from_gamma_srgb_channels(0.6, 0.3, 0.1, 1.);
+		Item::new_from_element(Raster::new_cpu(Image::new(2, 2, color)))
+			.with_attribute(ATTR_TRANSFORM, transform)
+			.with_attribute(ATTR_BLEND_MODE, blend_mode)
+	}
+
+	/// A unit square of a solid `color` placed by `transform`, blending by `blend_mode`.
+	fn colored_square(color: Color, transform: DAffine2, blend_mode: BlendMode) -> Item<Vector> {
+		use kurbo::Shape;
+
+		let mut item = Vector::item_from_bezpath(&kurbo::Rect::new(0., 0., 1., 1.).to_path(0.1));
+		item.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))));
+		item.set_attribute(ATTR_TRANSFORM, transform);
+		item.set_attribute(ATTR_BLEND_MODE, blend_mode);
+		item
+	}
+
+	/// The markup inside each mask showing what lies beneath a layer blending by a mode CSS lacks, in the order they're written to the `defs`.
+	fn layer_blend_masks(defs: &str) -> Vec<&str> {
+		defs.split(r#"<mask id="layer-blend-beneath-"#).skip(1).filter_map(|rest| rest.split("</mask>").next()).collect()
+	}
+
+	#[test]
+	fn svg_layers_in_modes_css_lacks_blend_onto_a_copy_of_what_lies_beneath() {
+		let placement = DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.));
+
+		for blend_mode in BlendMode::list().into_iter().flatten().copied() {
+			let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+			images.push(blended_image(placement, blend_mode));
+			let render = exported(&images);
+			let svg = render.svg.to_svg_string();
+
+			// The modes CSS has blend natively
+			if !blend_mode.reads_backdrop() {
+				let native = blend_mode == BlendMode::Normal || svg.contains(&blend_mode.render().trim().to_string());
+				assert!(native && layer_blend_masks(&render.svg_defs).is_empty(), "{blend_mode}: {svg}");
+				continue;
+			}
+
+			// The layer's alpha shows the blend, built on a copy of the image beneath, which also shows it by its alpha, and on copies of the layer
+			assert!(svg.contains(r#"mask="url(#layer-blend-shown-"#) && !svg.contains("mix-blend-mode: normal"), "{blend_mode}: {svg}");
+			let masks = layer_blend_masks(&render.svg_defs);
+			assert!(matches!(masks[..], [mask] if mask.contains(r##"<use href="#backdrop-"##)), "{blend_mode}: {}", render.svg_defs);
+			assert!(svg.contains(r##"<use href="#layer-blend-layer-"##), "{blend_mode}: {svg}");
+		}
+
+		// Divide is Color Dodge by the inverted layer, and Pin Light darkens then lightens
+		let routes = |blend_mode: BlendMode| {
+			let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+			images.push(blended_image(placement, blend_mode));
+			exported(&images).svg.to_svg_string()
+		};
+		assert!(routes(BlendMode::Divide).contains("mix-blend-mode: color-dodge"));
+		let pin_light = routes(BlendMode::PinLight);
+		assert!(pin_light.find("mix-blend-mode: darken") < pin_light.find("mix-blend-mode: lighten"), "{pin_light}");
+	}
+
+	#[test]
+	fn color_dodge_and_burn_layers_read_what_lies_beneath_only_below_a_full_fill() {
+		let placement = DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.));
+
+		for blend_mode in [BlendMode::ColorDodge, BlendMode::ColorBurn] {
+			for (fill, opacity) in [(1., 1.), (1., 0.5), (0.5, 1.), (0., 0.5)] {
+				let item = blended_image(placement, blend_mode).with_attribute(ATTR_OPACITY_FILL, fill).with_attribute(ATTR_OPACITY, opacity);
+				let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+				images.push(item.clone());
+				let render = exported(&images);
+				let svg = render.svg.to_svg_string();
+				let case = format!("{blend_mode} at fill {fill} and opacity {opacity}");
+
+				// At a full fill, at any opacity, the layer blends natively, with no effects group for Vello to draw it through and no copy of what lies beneath in SVG
+				let compositing = ItemRef::Item(&item).compositing(&RenderParams::default(), placement);
+				if fill >= 1. {
+					assert!(compositing.effects.is_none() && svg.contains(blend_mode.render().trim()), "{case}: {svg}");
+					assert!(layer_blend_masks(&render.svg_defs).is_empty() && !render.svg_defs.contains("backdrop-"), "{case}: {}", render.svg_defs);
+					continue;
+				}
+
+				// Below it, the layer moved toward neutral by its fill blends onto a copy of what lies beneath, as in the modes CSS lacks
+				assert!(compositing.effects.is_some(), "{case}");
+				assert!(
+					matches!(layer_blend_masks(&render.svg_defs)[..], [mask] if mask.contains(r##"<use href="#backdrop-"##)),
+					"{case}: {}",
+					render.svg_defs
+				);
+				assert!(svg.contains(r#"mask="url(#layer-blend-shown-"#) && render.svg_defs.contains("layer-blend-fill-shown-"), "{case}: {svg}");
+			}
+		}
+	}
+
+	#[test]
+	fn svg_pieces_beneath_the_content_blend_by_their_own_modes_unmoved_by_its_fill() {
+		use graphic_types::{EffectKind, EffectOperation};
+
+		let in_mode = |mut operation: EffectOperation, mode: BlendMode| {
+			if let EffectOperation::DropShadow { blend_mode, .. } | EffectOperation::OuterGlow { blend_mode, .. } = &mut operation {
+				*blend_mode = mode;
+			}
+			operation
+		};
+		let mut glow = in_mode(EffectOperation::default_for(EffectKind::OuterGlow), BlendMode::ColorDodge);
+		if let EffectOperation::OuterGlow { color, spread, size, .. } = &mut glow {
+			(*color, *spread, *size) = (Graphic::from(Color::from_gamma_srgb_channels(0.4, 0.2, 0.5, 1.)), 100., 2.);
+		}
+		let cases = [
+			(
+				"a Linear Burn shadow under normal content",
+				in_mode(drop_shadow(135., 3., 0.), BlendMode::LinearBurn),
+				BlendMode::Normal,
+				1.,
+			),
+			(
+				"a normal shadow under Linear Burn content at half fill",
+				in_mode(drop_shadow(135., 3., 0.), BlendMode::Normal),
+				BlendMode::LinearBurn,
+				0.5,
+			),
+			("a Color Dodge glow under Color Dodge content at half fill", glow, BlendMode::ColorDodge, 0.5),
+			(
+				"a Linear Burn shadow under Linear Burn content at half fill",
+				in_mode(drop_shadow(135., 3., 0.), BlendMode::LinearBurn),
+				BlendMode::LinearBurn,
+				0.5,
+			),
+		];
+
+		for (case, piece, content_mode, fill) in cases {
+			let piece_mode = match &piece {
+				EffectOperation::DropShadow { blend_mode, .. } | EffectOperation::OuterGlow { blend_mode, .. } => *blend_mode,
+				_ => unreachable!(),
+			};
+			let mut squares = List::new_from_item(colored_square(Color::WHITE, DAffine2::from_scale(DVec2::splat(30.)), BlendMode::Normal));
+			squares.push(orange_square_item(&[piece], fill, 1.).with_attribute(ATTR_BLEND_MODE, content_mode));
+			let render = exported(&squares);
+			let svg = render.svg.to_svg_string();
+
+			// The content's layer blends onto the copy of what lies beneath where its mode reads it at its fill, and a piece's where its own mode does, at full strength
+			let content_blends = content_mode.layer_reads_backdrop(fill as f32);
+			let blended_layers: Vec<&str> = svg
+				.match_indices(r#"<g id="layer-blend-layer-"#)
+				.filter_map(|(start, _)| element_markup(&svg[start..], r#"<g id="layer-blend-layer-"#))
+				.collect();
+			let holds_content = |layer: &str| layer.contains(r#"<g id="effects-content-"#);
+			assert_eq!(blended_layers.iter().filter(|layer| holds_content(layer)).count(), content_blends as usize, "{case}: {svg}");
+			assert_eq!(
+				blended_layers.iter().filter(|layer| !holds_content(layer)).count(),
+				piece_mode.reads_backdrop() as usize,
+				"{case}: {svg}"
+			);
+			assert_eq!(
+				render.svg_defs.matches(r#"<mask id="layer-blend-fill-shown-"#).count(),
+				(fill < 1. && content_blends) as usize,
+				"{case}"
+			);
+
+			// A piece in a mode CSS has blends natively, beneath the content
+			if piece_mode != BlendMode::Normal && !piece_mode.reads_backdrop() {
+				let native = svg.find(piece_mode.render().trim()).unwrap_or(usize::MAX);
+				assert!(native < svg.find("layer-blend-shown-").unwrap_or(usize::MAX), "{case}: {svg}");
+			}
+		}
+	}
+
+	#[test]
+	fn svg_color_dodge_and_burn_layers_blend_natively_over_a_shadow_beneath_them_not_knocked_out() {
+		use graphic_types::EffectOperation;
+
+		for (blend_mode, knockout) in [(BlendMode::ColorDodge, false), (BlendMode::ColorBurn, false), (BlendMode::ColorDodge, true)] {
+			let mut shadow = drop_shadow(135., 3., 0.);
+			if let EffectOperation::DropShadow { knockout: knocks_out, .. } = &mut shadow {
+				*knocks_out = knockout;
+			}
+			let mut squares = List::new_from_item(colored_square(Color::WHITE, DAffine2::from_scale(DVec2::splat(30.)), BlendMode::Normal));
+			squares.push(orange_square_item(&[shadow], 0.5, 1.).with_attribute(ATTR_BLEND_MODE, blend_mode));
+			let render = exported(&squares);
+			let svg = render.svg.to_svg_string();
+
+			// A copy of what lies beneath the item would leave out the shadow showing beneath the content, so the layer blends natively at its fill
+			let native = svg.contains(blend_mode.render().trim()) && layer_blend_masks(&render.svg_defs).is_empty();
+			assert_eq!(native, !knockout, "{blend_mode} over a shadow with knockout {knockout}: {svg}");
+		}
+	}
+
+	#[test]
+	fn svg_color_dodge_layers_blending_natively_fade_by_their_fill_in_their_first_effect_run() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// Opaque 0.4 gray in Color Dodge at half fill, made opaque, then scaled, then casting a normal shadow it doesn't knock out
+		let gray = Color::from_gamma_srgb_channels(0.4, 0.4, 0.4, 1.);
+		let mut content = Item::new_from_element(Raster::new_cpu(Image::new(2, 2, gray)))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(20.)) * DAffine2::from_scale(DVec2::splat(40.)))
+			.with_attribute(ATTR_BLEND_MODE, BlendMode::ColorDodge)
+			.with_attribute(ATTR_OPACITY_FILL, 0.5);
+		stamp_effect(&mut content, Effect::new(&EffectOperation::Adjustment(Adjustment::MakeOpaque { strength: 100. })));
+		content.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(20.)) * DAffine2::from_scale(DVec2::splat(60.)));
+		let mut shadow = drop_shadow(135., 10., 0.);
+		if let EffectOperation::DropShadow { knockout, .. } = &mut shadow {
+			*knockout = false;
+		}
+		stamp_effect(&mut content, Effect::new(&shadow));
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(128.)), false));
+		images.push(content);
+		let render = exported(&images);
+		let svg = render.svg.to_svg_string();
+
+		// It blends natively, and the fill fades it in the filter of the run Make Opaque is in, before that restores its alpha, as on the GPU
+		assert!(layer_blend_masks(&render.svg_defs).is_empty() && svg.contains("mix-blend-mode: color-dodge"), "{svg}");
+		let filters: Vec<&str> = render.svg_defs.split("<filter ").skip(1).filter_map(|rest| rest.split("</filter>").next()).collect();
+		let faded: Vec<&&str> = filters.iter().filter(|filter| filter.contains(r#"<feFuncA type="linear" slope="0.5""#)).collect();
+		assert!(
+			matches!(faded[..], [filter] if filter.contains(r#"<feFuncA type="table" tableValues="0.0000 1.0000"#)),
+			"{}",
+			render.svg_defs
+		);
+	}
+
+	#[test]
+	fn svg_layer_blends_with_nothing_beneath_draw_the_layer_faded_by_a_fill_moving_it_toward_neutral() {
+		let mut image = blended_image(DAffine2::from_scale(DVec2::splat(10.)), BlendMode::LinearDodge);
+		image.set_attribute(ATTR_OPACITY_FILL, 0.5);
+		let render = exported(&List::new_from_item(image));
+		let svg = render.svg.to_svg_string();
+
+		assert!(layer_blend_masks(&render.svg_defs).is_empty() && svg.contains(r#"opacity="0.5""#), "{svg}");
+	}
+
+	/// A 20 unit white image under `count` images, each a unit farther along the diagonal, adding onto what lies beneath them.
+	fn stacked_layer_blends(count: usize) -> List<Raster<CPU>> {
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		for index in 0..count {
+			images.push(blended_image(
+				DAffine2::from_translation(DVec2::splat(index as f64)) * DAffine2::from_scale(DVec2::splat(10.)),
+				BlendMode::LinearDodge,
+			));
+		}
+		images
+	}
+
+	#[test]
+	fn exported_svg_layer_blends_over_others_blend_onto_an_embedded_image_of_what_lies_beneath_rather_than_nested_copies() {
+		for count in [2, 3, 5] {
+			let render = exported(&stacked_layer_blends(count));
+
+			// Only the lowest copies what lies beneath in markup, and each above takes an image of the white image and the blends beneath it
+			let masks = layer_blend_masks(&render.svg_defs);
+			assert_eq!(masks.len(), count, "{count}: {}", render.svg_defs);
+			assert!(
+				masks[0].contains(r##"<use href="#backdrop-"##) && !deferred_image::holds_image_markers(masks[0]),
+				"{count}: {}",
+				masks[0]
+			);
+			assert_eq!(render.deferred_images.len(), count - 1, "{count}");
+			for (index, image) in render.deferred_images.iter().enumerate() {
+				assert_eq!(drawn_beneath(image), [index + 2], "{count}");
+				assert!(masks[index + 1].contains(&deferred_image::image_markers(image.id).0), "{count}: {}", masks[index + 1]);
+			}
+		}
+	}
+
+	#[test]
+	fn svg_layer_blends_where_no_image_can_replace_markup_leave_the_blends_beneath_out_of_theirs() {
+		const COUNT: usize = 20;
+		let images = stacked_layer_blends(COUNT);
+		let mut render = SvgRender::new();
+		let thumbnail = RenderParams {
+			thumbnail: true,
+			..Default::default()
+		};
+		images.render_svg(&mut render, &thumbnail);
+
+		// Every image blends, only the lowest onto a copy it references
+		let masks = layer_blend_masks(&render.svg_defs);
+		assert!(render.deferred_images.is_empty());
+		assert_eq!(masks.len(), COUNT, "{}", render.svg_defs);
+		assert_eq!(render.svg_defs.matches(r##"<use href="#backdrop-"##).count(), 1, "{}", render.svg_defs);
+
+		// Each above copies the images beneath without the blends they draw, so it grows with them rather than doubling
+		for (index, mask) in masks.iter().enumerate().skip(1) {
+			assert!(mask.contains("<image") && !mask.contains("layer-blend-beneath-"), "mask {index}: {mask}");
+			assert!(mask.len() <= (index + 1) * masks[1].len(), "mask {index} holds {} bytes against {}", mask.len(), masks[1].len());
+		}
+	}
+
+	#[test]
+	fn svg_layer_blends_in_a_faded_group_copy_only_what_the_group_drew_beneath_them() {
+		let (orange, blue) = (Color::from_gamma_srgb_channels(1., 0.5, 0., 1.), Color::from_gamma_srgb_channels(0., 0., 1., 1.));
+		let square = |color: Color, scale: f64, blend_mode: BlendMode| colored_square(color, DAffine2::from_scale(DVec2::splat(scale)), blend_mode);
+
+		// An orange square beneath a faded group of a blue square and one blending onto it
+		let mut inner = List::new_from_item(square(blue, 10., BlendMode::Normal));
+		inner.push(square(orange, 8., BlendMode::LinearDodge));
+		let group = Item::new_from_element(Graphic::VectorList(inner)).with_attribute(ATTR_OPACITY, 0.5);
+		let mut list = List::new_from_item(Item::new_from_element(Graphic::VectorList(List::new_from_item(square(orange, 20., BlendMode::Normal)))));
+		list.push(group);
+		let render = exported(&list);
+		let svg = render.svg.to_svg_string();
+
+		// The group isolates what it draws, so the blend copies only the blue square beneath it
+		let masks = layer_blend_masks(&render.svg_defs);
+		let [mask] = masks[..] else { panic!("one layer blends: {}", render.svg_defs) };
+		let copied = mask
+			.split(r##"<use href="#"##)
+			.nth(1)
+			.and_then(|rest| rest.split('"').next())
+			.expect("the mask copies what lies beneath");
+		let wrapper = element_markup(&svg, &format!(r#"<g id="{copied}""#)).expect("the copied markup is wrapped");
+		assert!(wrapper.contains(r##"fill="#0000ff""##) && !wrapper.contains(r##"fill="#ff8000""##), "{wrapper}");
+	}
+
+	#[test]
+	fn svg_blend_ifs_fade_a_layer_once_it_blends_by_a_mode_css_lacks() {
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_start = 50.;
+		let mut item = blend_if_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), ranges, false);
+		item.set_attribute(ATTR_BLEND_MODE, BlendMode::LinearBurn);
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(item);
+		let render = exported(&images);
+		let svg = render.svg.to_svg_string();
+
+		// Blend If's mask goes on a group around the blend, which its layer's alpha shows
+		let faded = element_markup(&svg, r#"<g mask="url(#blend-if-mask-"#).unwrap_or_else(|| panic!("Blend If fades the layer: {svg}"));
+		assert!(faded.contains(r#"mask="url(#layer-blend-shown-"#), "{faded}");
+	}
+
+	#[test]
+	fn svg_layer_blends_in_the_viewport_embed_the_layers_images_and_read_an_image_of_the_canvases_beneath() {
+		use graphic_types::raster_types::Image;
+
+		// An opaque white image in Darker Color over an opaque gray one, which keeps the gray
+		let gray =
+			Item::new_from_element(Raster::new_cpu(Image::new(2, 2, Color::from_gamma_srgb_channels(0.5, 0.5, 0.5, 1.)))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(20.)));
+		let white = white_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), false).with_attribute(ATTR_BLEND_MODE, BlendMode::DarkerColor);
+		let mut images = List::new_from_item(gray);
+		images.push(white);
+		let mut render = SvgRender::new();
+		images.render_svg(&mut render, &RenderParams::default());
+		let svg = render.svg.to_svg_string();
+
+		// The layer's image is embedded, so the masks reading its alpha and luma through references to it read its own pixels
+		let layer = element_markup(&svg, r#"<g id="layer-blend-layer-"#).unwrap_or_else(|| panic!("the layer blends: {svg}"));
+		assert!(layer.contains(r#"href="data:image/png"#) && !layer.contains("data-canvas-placeholder"), "{layer}");
+
+		// The gray image draws through a canvas, which no mask can read, so they read the GPU's image of it instead
+		let [beneath] = &render.deferred_images[..] else {
+			panic!("one image of what lies beneath: {}", render.deferred_images.len())
+		};
+		assert!(matches!(beneath.content, DeferredContent::Beneath { .. }) && !beneath.render_params.to_canvas());
+		let masks = layer_blend_masks(&render.svg_defs);
+		assert!(
+			svg.contains("data-canvas-placeholder") && !render.svg_defs.contains(r##"<use href="#backdrop-"##),
+			"{}",
+			render.svg_defs
+		);
+		assert!(masks.len() == 1 && masks[0].contains(&deferred_image::image_markers(beneath.id).0), "{masks:?}");
+	}
+
+	#[test]
+	fn svg_layer_blends_in_the_viewport_draw_through_canvases_where_they_blend_onto_nothing() {
+		use graphic_types::raster_types::Image;
+
+		let image = |color: Color, scale: f64| Item::new_from_element(Raster::new_cpu(Image::new(2, 2, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(scale)));
+		let blended = |clipped: bool| {
+			let image = image(Color::from_gamma_srgb_channels(0.6, 0.3, 0.1, 1.), 10.).with_attribute(ATTR_CLIPPING_MASK, clipped);
+			Item::new_from_element(Graphic::RasterCPU(Box::new(image))).with_attribute(ATTR_BLEND_MODE, BlendMode::LinearBurn)
+		};
+
+		// Alone, alone in a normal group (whose tag draws nothing beneath it), or clipped by the image beneath, which keeps it from blending
+		let alone = List::new_from_item(blended(false));
+		let in_group = List::new_from_item(Item::new_from_element(Graphic::RasterCPU(Box::new(
+			image(Color::from_gamma_srgb_channels(0.6, 0.3, 0.1, 1.), 10.).with_attribute(ATTR_BLEND_MODE, BlendMode::LinearBurn),
+		))));
+		let mut clipped = List::new_from_item(Item::new_from_element(Graphic::RasterCPU(Box::new(image(Color::WHITE, 20.)))));
+		clipped.push(blended(true));
+
+		for (case, graphics) in [("alone", alone), ("in a group", in_group), ("clipped", clipped)] {
+			let mut render = SvgRender::new();
+			graphics.render_svg(&mut render, &RenderParams::default());
+			let svg = render.svg.to_svg_string();
+			assert!(layer_blend_masks(&render.svg_defs).is_empty() && !svg.contains("data:image/png"), "{case}: {svg}");
+		}
+	}
+
+	#[test]
+	fn svg_layer_blends_wrap_the_image_the_gpu_renders_of_content_no_filter_expresses() {
+		use graphic_types::raster_types::Image;
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// No SVG filter carries out the Vibrance, so the GPU renders the image, in Linear Burn at a fill of half and under Blend If's mask
+		let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+		ranges.underlying.gray.range_start = 50.;
+		let mut item = blended_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), BlendMode::LinearBurn);
+		stamp_effect(&mut item, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+		stamp_effect(&mut item, Effect::new(&EffectOperation::Adjustment(Adjustment::Vibrance { vibrance: 0., saturation: -100. })));
+		item.set_attribute(ATTR_OPACITY_FILL, 0.5);
+		item.set_attribute(ATTR_OPACITY, 0.8);
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(item);
+
+		for (case, render_params) in [("exported", exported_params()), ("in the viewport", RenderParams::default())] {
+			let mut render = SvgRender::new();
+			images.render_svg(&mut render, &render_params);
+			let mut svg = render.svg.to_svg_string();
+
+			// The image takes the blend's groups and its opacity, and Blend If's mask around them, rather than its mode in CSS, which has none of them
+			let items = render.deferred_images.iter().filter(|image| matches!(image.content, DeferredContent::Item(_))).collect::<Vec<_>>();
+			let [image] = items[..] else { panic!("{case}: one image of the item, not {}", items.len()) };
+			assert!(
+				image.blend_mode == BlendMode::Normal && image.opacity == 1. && image.mask.is_none() && !image.render_params.to_canvas(),
+				"{case}"
+			);
+			let DeferredContent::Item(Graphic::RasterCPU(content)) = &image.content else {
+				panic!("{case}: the raster's image")
+			};
+			assert!(content.attribute::<f64>(ATTR_OPACITY_FILL).is_none(), "{case}: the blend moves the image by its fill");
+
+			let faded = element_markup(&svg, r#"<g mask="url(#blend-if-mask-"#).unwrap_or_else(|| panic!("{case}: Blend If fades the layer: {svg}"));
+			let shown = element_markup(faded, r#"<g mask="url(#layer-blend-shown-"#).unwrap_or_else(|| panic!("{case}: the layer blends: {faded}"));
+			assert!(shown.contains(r#"opacity="0.8""#) && render.svg_defs.contains("layer-blend-fill-shown-"), "{case}: {shown}");
+			let layer = element_markup(shown, r#"<g id="layer-blend-layer-"#).unwrap_or_else(|| panic!("{case}: the layer is referenced: {shown}"));
+			assert!(layer.contains(&deferred_image::image_markers(image.id).0), "{case}: {layer}");
+
+			// The markup between the markers, shown while the GPU renders the image or if it can't, takes the opacity and fill only from the blend around it
+			assert!(!layer.contains(" opacity=") && svg.matches(r#" opacity="0.8""#).count() == 1, "{case}: {svg}");
+
+			// Once the GPU's image replaces its markers, it's embedded in the layer the masks read
+			let layout = image.layout(DAffine2::IDENTITY, DVec2::splat(100.), 8192).expect("the image lies in view");
+			deferred_image::substitute_deferred_image(&mut svg, &mut Vec::new(), &layout.placement, &Raster::new_cpu(Image::new(2, 2, Color::BLACK)));
+			let layer = element_markup(&svg, r#"<g id="layer-blend-layer-"#).unwrap_or_default();
+			assert!(layer.contains(r#"href="data:image/png"#) && !layer.contains("<foreignObject"), "{case}: {layer}");
+		}
+	}
+
+	#[test]
+	fn svg_layer_blends_of_images_the_gpu_renders_with_pieces_in_modes_of_their_own_leave_the_fill_to_the_content() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// No SVG filter carries out the Motion Blur, so the GPU renders the image, in Linear Burn at no fill with a shadow multiplying beneath it
+		let mut item = blended_image(DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::splat(10.)), BlendMode::LinearBurn);
+		stamp_effect(
+			&mut item,
+			Effect::new(&EffectOperation::MotionBlur {
+				angle: 0.,
+				distance: 4.,
+				gamma: false,
+			}),
+		);
+		stamp_effect(&mut item, Effect::new(&drop_shadow(135., 3., 0.)));
+		item.set_attribute(ATTR_OPACITY_FILL, 0.);
+		let mut images = List::new_from_item(white_image(DAffine2::from_scale(DVec2::splat(20.)), false));
+		images.push(item);
+		let render = exported(&images);
+		let svg = render.svg.to_svg_string();
+
+		// The image blends whole at full strength, which leaves the shadow shown, while the GPU fades the content by the fill
+		let items = render.deferred_images.iter().filter(|image| matches!(image.content, DeferredContent::Item(_))).collect::<Vec<_>>();
+		let [image] = items[..] else { panic!("one image of the item, not {}", items.len()) };
+		let DeferredContent::Item(Graphic::RasterCPU(content)) = &image.content else {
+			panic!("the raster's image")
+		};
+		assert!(content.attribute::<f64>(ATTR_OPACITY_FILL).is_some_and(|fill| *fill == 0.));
+		assert!(svg.contains(r#"mask="url(#layer-blend-shown-"#) && !render.svg_defs.contains("layer-blend-fill-shown-"), "{svg}");
+	}
+
+	#[test]
+	fn svg_layer_blends_of_images_the_gpu_renders_of_shapes_no_filter_draws_fade_the_markup_standing_in_once() {
+		use graphic_types::{Effect, EffectOperation, stamp_effect};
+
+		// A square in Linear Burn at half opacity with a Motion Blur stamped before its height collapsed, leaving no space for a filter to measure in
+		let mut square = colored_square(Color::from_gamma_srgb_channels(1., 0.5, 0., 1.), DAffine2::from_scale(DVec2::splat(10.)), BlendMode::LinearBurn);
+		stamp_effect(
+			&mut square,
+			Effect::new(&EffectOperation::MotionBlur {
+				angle: 0.,
+				distance: 4.,
+				gamma: false,
+			}),
+		);
+		square.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(5.)) * DAffine2::from_scale(DVec2::new(10., 0.)));
+		square.set_attribute(ATTR_OPACITY, 0.5);
+		let mut squares = List::new_from_item(colored_square(Color::WHITE, DAffine2::from_scale(DVec2::splat(20.)), BlendMode::Normal));
+		squares.push(square);
+
+		for (case, render_params) in [("exported", exported_params()), ("in the viewport", RenderParams::default())] {
+			let mut render = SvgRender::new();
+			squares.render_svg(&mut render, &render_params);
+			let svg = render.svg.to_svg_string();
+
+			// The markup between the markers, shown while the GPU renders the image or if it can't, takes the opacity only from the blend around it
+			let [image] = &render.deferred_images[..] else {
+				panic!("{case}: one image of the square, not {}", render.deferred_images.len())
+			};
+			let layer = element_markup(&svg, r#"<g id="layer-blend-layer-"#).unwrap_or_else(|| panic!("{case}: the square blends: {svg}"));
+			assert!(
+				layer.contains(&deferred_image::image_markers(image.id).0) && layer.contains("<path") && !layer.contains(" filter="),
+				"{case}: {layer}"
+			);
+			assert!(!layer.contains(" opacity=") && svg.matches(r#" opacity="0.5""#).count() == 1, "{case}: {svg}");
+		}
+	}
+
+	/// The render parameters of an export.
+	fn exported_params() -> RenderParams {
+		RenderParams {
+			for_export: true,
+			..Default::default()
+		}
 	}
 }

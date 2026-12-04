@@ -908,7 +908,7 @@ fn random_fields_match_the_cpu_zoomed_out_and_away_from_the_origin() {
 	let (width, origin) = (32, glam::DVec2::new(-1000., -600.));
 	let placement = DAffine2::from_translation(origin) * DAffine2::from_scale(glam::DVec2::splat(2. * width as f64));
 	let view = DAffine2::from_scale(glam::DVec2::splat(0.5)) * DAffine2::from_translation(-origin);
-	let noise = |amount, distribution, monochromatic| EffectOperation::AddNoise {
+	let noise = |amount, distribution, monochromatic| EffectOperation::Speckle {
 		amount,
 		distribution,
 		monochromatic,
@@ -959,7 +959,7 @@ fn random_fields_stay_in_place_far_from_the_origin() {
 
 	// Noise over an endless color whose cells lie past where 32-bit floats hold every integer, rendered there and a pixel further right
 	let size = UVec2::splat(16);
-	let noise = EffectOperation::AddNoise {
+	let noise = EffectOperation::Speckle {
 		amount: 40.,
 		distribution: NoiseDistribution::Uniform,
 		monochromatic: false,
@@ -1377,6 +1377,46 @@ fn a_clipping_base_clips_by_its_blur_but_not_by_its_shadow() {
 }
 
 #[test]
+fn endless_layers_clip_to_the_shape_beneath_them() {
+	use core_types::list::{ATTR_APPEARANCE, Item, List};
+	use core_types::{ATTR_CLIPPING_MASK, Color as GraphicColor};
+	use graphic_types::generator::Generator;
+	use graphic_types::vector_types::gradient::Gradient;
+	use graphic_types::{Appearance, Coverage, Graphic, Vector};
+	use rendering::{Render, RenderParams};
+	use vello_gpu::kurbo::Shape;
+
+	let size = UVec2::new(128, 128);
+	let mut square = Vector::item_from_bezpath(&Rect::new(30., 30., 80., 80.).to_path(0.1));
+	square.set_attribute(
+		ATTR_APPEARANCE,
+		Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(GraphicColor::WHITE))),
+	);
+	let base = Item::new_from_element(Graphic::VectorList(List::new_from_item(square)));
+
+	// Layers of a color, a gradient, and noise, each clipped to a square beneath it
+	let layers = [
+		("color", Graphic::from(Item::new_from_element(GraphicColor::RED).with_attribute(ATTR_CLIPPING_MASK, true))),
+		(
+			"gradient",
+			Graphic::from(Item::new_from_element(Gradient::from(vec![GraphicColor::RED, GraphicColor::BLUE])).with_attribute(ATTR_CLIPPING_MASK, true)),
+		),
+		("noise", Graphic::from(Item::new_from_element(Generator::Noise).with_attribute(ATTR_CLIPPING_MASK, true))),
+	];
+	for (name, layer) in layers {
+		let graphic = Graphic::GraphicList([base.clone(), Item::new_from_element(layer)].into_iter().collect());
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+
+		assert_eq!(pixel(&pixels, size, 55, 55)[3], 255, "{name}: the layer shows within the square");
+		for (x, y) in [(10, 10), (100, 55), (55, 100), (120, 120)] {
+			assert_eq!(pixel(&pixels, size, x, y)[3], 0, "{name}: the layer is clipped away at ({x}, {y}), past the square");
+		}
+	}
+}
+
+#[test]
 fn feathers_fade_the_content_to_nothing_at_its_edges() {
 	use graphic_types::EffectOperation;
 
@@ -1607,7 +1647,7 @@ fn gpu_effect_texels(effects: &graphic_types::Effects, texels: &[[half::f16; 4]]
 
 	let mut textures = crate::vello_effects::EffectTextures::default();
 	let layers = graphic_types::effect_layers::EffectLayers::plan(effects, BlendMode::Normal, 1., false);
-	let results = effect_passes.apply(device, &queue, &mut textures, &content, effects, &layers, 1., 1., DAffine2::IDENTITY, None, &paints, None);
+	let results = effect_passes.apply(device, &queue, &mut textures, &content, effects, &layers, 1., 1., DAffine2::IDENTITY, None, &paints, None, None);
 	let (result, _) = results.into_iter().next()?;
 	drop(queue);
 
@@ -1786,6 +1826,1213 @@ fn later_shadows_stack_over_earlier_ones_beneath_the_content() {
 	assert_eq!(pixel(&pixels, size, 82, 82), [0, 0, 255, 255], "the later shadow is on top");
 	assert_eq!(pixel(&pixels, size, 88, 88), [0, 0, 0, 255], "the earlier shadow reaches further");
 	assert_eq!(pixel(&pixels, size, 93, 93)[3], 0, "no shadow of a shadow");
+}
+
+#[test]
+fn background_blurs_blur_what_lies_beneath_within_the_content() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(128, 128);
+	let square = Rect::new(32., 32., 96., 96.);
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 6.,
+		box_blur: false,
+		gamma: false,
+	}]);
+
+	// Red to the left of x = 64 and blue to the right, beneath a square of no fill straddling the border, inside a clip of all but the bottom rows, which the restart keeps clipping
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &Rect::new(0., 0., 128., 120.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 0, 0), None, &Rect::new(0., 0., 64., 128.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0, 0, 255), None, &Rect::new(64., 0., 128., 128.));
+		scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(square), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square)
+		});
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0, 255, 0), None, &Rect::new(0., 100., 128., 128.));
+		scene.pop_layer();
+	};
+	let Some(pixels) = render(size, draw) else { return };
+
+	let [red, _, blue, alpha] = pixel(&pixels, size, 64, 64);
+	assert!(red > 100 && blue > 100 && alpha == 255, "the border blurs within the content: {:?}", pixel(&pixels, size, 64, 64));
+	assert_eq!(pixel(&pixels, size, 40, 64), [255, 0, 0, 255], "far from the border, the blur leaves red");
+	assert_eq!(pixel(&pixels, size, 63, 20), [255, 0, 0, 255], "outside the content, the border stays sharp");
+	assert_eq!(pixel(&pixels, size, 64, 20), [0, 0, 255, 255], "on both sides");
+	assert_eq!(pixel(&pixels, size, 20, 110), [0, 255, 0, 255], "what's drawn after it is clipped as before");
+	assert_eq!(pixel(&pixels, size, 20, 124)[3], 0, "past the clip");
+}
+
+#[test]
+fn background_blurs_show_what_lies_beneath_them_in_any_effect_space() {
+	use glam::{DMat2, DVec2};
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(128, 128);
+	let square = Rect::new(32., 32., 96., 96.);
+	let background_blur = EffectOperation::BackgroundBlur {
+		radius: 1.,
+		box_blur: false,
+		gamma: false,
+	};
+	let box_blur = EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius: 1.,
+		box_blur: true,
+		gamma: false,
+	};
+
+	// Glass stretched or sheared since its blur was stamped, and turned glass with a box blur, each rendered along its effect space's axes
+	let stretched = DAffine2::from_scale(DVec2::new(2., 1.));
+	let sheared = DAffine2::from_mat2(DMat2::from_cols(DVec2::X, DVec2::new(0.5, 1.)));
+	let turned = DAffine2::from_angle(30_f64.to_radians());
+	let cases = [
+		("stretched", stretched, vec![background_blur.clone()]),
+		("sheared", sheared, vec![background_blur.clone()]),
+		("turned", turned, vec![background_blur, box_blur]),
+	];
+
+	// A color in each quarter of the render, beneath a square of no fill covering part of each
+	let (green, white) = (Color::from_rgb8(0, 255, 0), Color::from_rgb8(255, 255, 255));
+	let quarters = [(0., 0., RED), (64., 0., green), (0., 64., BLUE), (64., 64., white)];
+
+	for (name, effect_space, operations) in cases {
+		let effects = Effects::from_operations(operations);
+		let draw = |scene: &mut VelloSceneBuilder| {
+			for (x, y, color) in quarters {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(x, y, x + 64., y + 64.));
+			}
+			scene.draw_effects(&effects, 0., 1., BlendMode::Normal, true, Some(square), effect_space, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square)
+			});
+		};
+		let Some(pixels) = render(size, draw) else { return };
+
+		// Each quarter shows through the glass where it lies, near the borders between them and near the glass's corners
+		let shown = [
+			(54, 54, [255, 0, 0]),
+			(74, 54, [0, 255, 0]),
+			(54, 74, [0, 0, 255]),
+			(74, 74, [255, 255, 255]),
+			(38, 38, [255, 0, 0]),
+			(90, 38, [0, 255, 0]),
+			(38, 90, [0, 0, 255]),
+			(90, 90, [255, 255, 255]),
+		];
+		for (x, y, expected) in shown {
+			let [red, green, blue, alpha] = pixel(&pixels, size, x, y);
+			let close = [red, green, blue].iter().zip(expected).all(|(&channel, expected)| channel.abs_diff(expected) <= 2);
+			assert!(close && alpha == 255, "{name} glass at ({x}, {y}): {:?} against {expected:?}", pixel(&pixels, size, x, y));
+		}
+	}
+}
+
+#[test]
+fn masks_cut_what_background_blurs_blur_as_they_cut_the_content() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, MaskMode, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Red to the left of x = 64 and blue to the right, then glass of no fill straddling the border, masked to its top half
+	let image = |color: core_types::Color, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let top_half = image(core_types::Color::WHITE, DVec2::ZERO, DVec2::new(1., 0.5));
+	let operations = [
+		EffectOperation::BackgroundBlur {
+			radius: 6.,
+			box_blur: false,
+			gamma: false,
+		},
+		EffectOperation::Mask {
+			mask: Graphic::RasterCPU(Box::new(top_half)),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		},
+	];
+	let mut glass = image(core_types::Color::WHITE, DVec2::splat(32.), DVec2::splat(64.)).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+	operations.iter().for_each(|operation| stamp_effect(&mut glass, Effect::new(operation)));
+	let mut images = List::new_from_item(image(core_types::Color::RED, DVec2::ZERO, DVec2::new(64., 128.)));
+	images.push(image(core_types::Color::BLUE, DVec2::new(64., 0.), DVec2::new(64., 128.)));
+	images.push(glass);
+	let graphic = Graphic::RasterCPUList(images);
+
+	let size = UVec2::new(128, 128);
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	let [red, _, blue, _] = pixel(&pixels, size, 64, 40);
+	assert!(red > 100 && blue > 100, "the border blurs within the shown glass: {:?}", pixel(&pixels, size, 64, 40));
+	assert_eq!(pixel(&pixels, size, 64, 88), [0, 0, 255, 255], "where the mask hides the glass, the border stays sharp");
+	assert_eq!(pixel(&pixels, size, 63, 88), [255, 0, 0, 255], "on both sides");
+}
+
+#[test]
+fn masks_trailing_background_blurs_fade_the_copy_with_the_content_as_one_layer_on_the_gpu_and_in_svg() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::{Item, List};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, MaskMode, stamp_effect};
+	use rendering::{Render, RenderParams, RenderSvgSegmentList, SvgRender};
+
+	// Black to the left of x = 64 and white to the right, then opaque white glass over the border, faded by half by a black luminance mask at half density
+	let image = |color: core_types::Color, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let operations = [
+		EffectOperation::BackgroundBlur {
+			radius: 8.,
+			box_blur: false,
+			gamma: true,
+		},
+		EffectOperation::Mask {
+			mask: Graphic::RasterCPU(Box::new(image(core_types::Color::BLACK, DVec2::ZERO, DVec2::ONE))),
+			mode: MaskMode::Luminance,
+			density: 50.,
+			feather: 0.,
+			invert: false,
+		},
+	];
+	let mut glass = image(core_types::Color::WHITE, DVec2::splat(32.), DVec2::splat(64.));
+	operations.iter().for_each(|operation| stamp_effect(&mut glass, Effect::new(operation)));
+	let mut images = List::new_from_item(image(core_types::Color::BLACK, DVec2::ZERO, DVec2::new(64., 128.)));
+	images.push(image(core_types::Color::WHITE, DVec2::new(64., 0.), DVec2::new(64., 128.)));
+	images.push(glass);
+	let graphic = Graphic::RasterCPUList(images);
+
+	// SVG applies the mask once, to a group around the blurred copy and the content, so the copy doesn't show through the faded content
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	graphic.render_svg(&mut svg, &export);
+	let markup = svg.svg.to_svg_string();
+	assert_eq!(markup.matches(r#"mask="url(#mask-"#).count(), 1, "{markup}");
+	let faded = element_markup(&markup, r#"<g mask="url(#mask-"#).unwrap_or_default();
+	assert!(faded.contains(r##"<use href="#backdrop-"##) && faded.contains("<image"), "{markup}");
+
+	// On the GPU, the opaque content hides the copy, so the faded layer shows half white over each side of the border, blurred or not
+	let size = UVec2::new(128, 128);
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	for (x, expected) in [(40, 128), (60, 128), (68, 255), (88, 255)] {
+		let [red, green, blue, alpha] = pixel(&pixels, size, x, 64);
+		let close = [red, green, blue].iter().all(|channel| channel.abs_diff(expected) <= 2);
+		assert!(close && alpha == 255, "at x = {x}: {:?} against {expected}", pixel(&pixels, size, x, 64));
+	}
+}
+
+/// The markup of the first element with an opening tag starting with `opening`, through its closing tag, so it holds just that element and those inside it.
+fn element_markup<'a>(markup: &'a str, opening: &str) -> Option<&'a str> {
+	let start = markup.find(opening)?;
+	let name = opening.strip_prefix('<')?.split([' ', '/', '>']).next()?;
+	let (open, close) = (format!("<{name}"), format!("</{name}>"));
+
+	// Its closing tag is the one returning the nesting of tags of its name to none
+	let (mut depth, mut index) = (0, start);
+	while let Some(offset) = markup[index..].find('<') {
+		let tag_start = index + offset;
+		index = tag_start + markup[tag_start..].find('>')? + 1;
+		let tag = &markup[tag_start..index];
+
+		if tag == close {
+			depth -= 1;
+			if depth == 0 {
+				return Some(&markup[start..index]);
+			}
+		} else if tag.strip_prefix(&open).is_some_and(|rest| rest.starts_with([' ', '>'])) && !tag.ends_with("/>") {
+			depth += 1;
+		}
+	}
+	None
+}
+
+#[test]
+fn background_blurs_inside_a_faded_group_blur_what_the_group_drew_beneath_them() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_OPACITY, ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Red to the left of x = 64 and blue to the right, then glass of no fill straddling the border, in a group at half opacity
+	let image = |color: core_types::Color, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let mut images = List::new_from_item(image(core_types::Color::RED, DVec2::ZERO, DVec2::new(64., 128.)));
+	images.push(image(core_types::Color::BLUE, DVec2::new(64., 0.), DVec2::new(64., 128.)));
+	let blur = EffectOperation::BackgroundBlur {
+		radius: 6.,
+		box_blur: false,
+		gamma: false,
+	};
+	let mut glass = image(core_types::Color::WHITE, DVec2::splat(32.), DVec2::splat(64.)).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+	stamp_effect(&mut glass, Effect::new(&blur));
+	images.push(glass);
+	let group = Graphic::Graphic(Box::new(Item::new_from_element(Graphic::RasterCPUList(images)).with_attribute(ATTR_OPACITY, 0.5_f64)));
+
+	let size = UVec2::new(128, 128);
+	let Some(pixels) = render(size, |scene| group.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The group renders offscreen, where its glass finds what it drew so far beneath it, all faded by half
+	let [red, _, blue, alpha] = pixel(&pixels, size, 64, 64);
+	assert!(
+		red > 100 && blue > 100 && alpha.abs_diff(128) <= 2,
+		"the border blurs within the glass: {:?}",
+		pixel(&pixels, size, 64, 64)
+	);
+	let [red, _, blue, _] = pixel(&pixels, size, 64, 20);
+	assert!(red == 0 && blue > 200, "outside the glass, the border stays sharp: {:?}", pixel(&pixels, size, 64, 20));
+}
+
+#[test]
+fn svgs_blur_an_image_the_gpu_renders_of_what_lies_beneath_glass_over_other_glass() {
+	use core_types::list::{Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::deferred_image::DeferredContent;
+	use rendering::{Render, RenderParams, SvgRender};
+
+	let Some(executor) = executor() else { return };
+
+	// Red to the left of x = 64 and blue to the right, then a pane of glass of no fill over the border, and a larger pane over that
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let glass = |min: DVec2, size: DVec2| {
+		let mut glass = image(GraphicColor::WHITE, min, size).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 6.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		glass
+	};
+	let mut beneath = List::new_from_item(image(GraphicColor::RED, DVec2::ZERO, DVec2::new(64., 128.)));
+	beneath.push(image(GraphicColor::BLUE, DVec2::new(64., 0.), DVec2::new(64., 128.)));
+	beneath.push(glass(DVec2::new(32., 16.), DVec2::new(64., 32.)));
+	let mut images = beneath.clone();
+	images.push(glass(DVec2::new(16., 8.), DVec2::new(96., 64.)));
+
+	// SVG blurs an image of what lies beneath the upper pane, the lower pane included, rather than a copy holding the lower pane's copy
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	Graphic::RasterCPUList(images).render_svg(&mut svg, &export);
+	let [deferred] = &svg.deferred_images[..] else {
+		panic!("expected one image, got {}", svg.deferred_images.len())
+	};
+	assert!(matches!(deferred.content, DeferredContent::Beneath { .. }));
+
+	let size = UVec2::splat(128);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: size,
+		..Default::default()
+	};
+	let (placement, image_size, image_pixels) = {
+		let _turn = take_turn();
+		let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+		let [(placement, texture)] = &rendered[..] else {
+			panic!("expected one image, got {}", rendered.len())
+		};
+		(placement.clone(), UVec2::new(texture.width(), texture.height()), executor.read_texture_pixels(texture).unwrap())
+	};
+	let image_pixel = |x: u32, y: u32| {
+		let unit = placement.transform.inverse().transform_point2(DVec2::new(x as f64 + 0.5, y as f64 + 0.5));
+		let texel = (unit * image_size.as_dvec2()).floor().as_uvec2();
+		let start = ((texel.y * image_size.x + texel.x) * 4) as usize;
+		<[u8; 4]>::try_from(&image_pixels[start..start + 4]).unwrap()
+	};
+
+	// The image matches the GPU's own render of what lies beneath: the border blurred within the lower pane and sharp beside it
+	let beneath = Graphic::RasterCPUList(beneath);
+	let Some(pixels) = render(size, |scene| beneath.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	let [red, _, blue, _] = image_pixel(64, 32);
+	assert!(red > 100 && blue > 100, "the border blurs within the lower pane: {:?}", image_pixel(64, 32));
+	assert_eq!([image_pixel(63, 60), image_pixel(64, 60)], [[255, 0, 0, 255], [0, 0, 255, 255]], "beside it, the border stays sharp");
+	for (x, y) in [(64, 32), (40, 32), (88, 32), (60, 20), (68, 44), (20, 12), (108, 68)] {
+		let (expected, actual) = (pixel(&pixels, size, x, y), image_pixel(x, y));
+		assert!(expected.iter().zip(actual).all(|(&a, b)| a.abs_diff(b) <= 2), "at ({x}, {y}): {actual:?} against {expected:?}");
+	}
+}
+
+#[test]
+fn svgs_blur_images_of_what_lies_beneath_glass_cut_by_its_clipping_artboard_before_the_glass_beneath_blurs_it() {
+	use core_types::list::{ATTR_CLIP, ATTR_DIMENSIONS, ATTR_LOCATION, Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_BACKGROUND, ATTR_OPACITY_FILL, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Artboard, Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	let Some(executor) = executor() else { return };
+
+	// A white clipping artboard holding red just past its left edge, then two overlapping panes of glass of no fill just inside it
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let glass = |min: DVec2, size: DVec2| {
+		let mut glass = image(GraphicColor::WHITE, min, size).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 6.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		glass
+	};
+	let artboards = |panes: usize| {
+		let mut content = List::new_from_item(image(GraphicColor::RED, DVec2::new(-24., 8.), DVec2::new(20., 48.)));
+		content.push(glass(DVec2::new(2., 16.), DVec2::new(40., 32.)));
+		if panes > 1 {
+			content.push(glass(DVec2::new(4., 12.), DVec2::new(48., 40.)));
+		}
+		let mut artboards = List::new_from_element(Artboard::new(List::new_from_element(Graphic::RasterCPUList(content))));
+		artboards.set_attribute(ATTR_LOCATION, 0, DVec2::new(32., 0.));
+		artboards.set_attribute(ATTR_DIMENSIONS, 0, DVec2::new(96., 64.));
+		artboards.set_attribute(ATTR_BACKGROUND, 0, GraphicColor::WHITE);
+		artboards.set_attribute(ATTR_CLIP, 0, true);
+		artboards
+	};
+
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	artboards(2).render_svg(&mut svg, &export);
+	let size = UVec2::new(128, 64);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: size,
+		..Default::default()
+	};
+	let (placement, image_size, image_pixels) = {
+		let _turn = take_turn();
+		let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+		let [(placement, texture)] = &rendered[..] else {
+			panic!("expected one image, got {}", rendered.len())
+		};
+		(placement.clone(), UVec2::new(texture.width(), texture.height()), executor.read_texture_pixels(texture).unwrap())
+	};
+	let image_pixel = |x: u32, y: u32| {
+		let user = placement.user_to_document.inverse().transform_point2(DVec2::new(x as f64 + 0.5, y as f64 + 0.5));
+		let texel = (placement.transform.inverse().transform_point2(user) * image_size.as_dvec2()).floor().as_uvec2();
+		let start = ((texel.y * image_size.x + texel.x) * 4) as usize;
+		<[u8; 4]>::try_from(&image_pixels[start..start + 4]).unwrap()
+	};
+
+	// The image of what lies beneath the upper pane matches the GPU's own render, where the lower pane blurs only the white the artboard clips to
+	let beneath = artboards(1);
+	let Some(pixels) = render(size, |scene| beneath.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	for (x, y) in [(33, 32), (35, 24), (38, 40), (60, 32)] {
+		let (expected, actual) = (pixel(&pixels, size, x, y), image_pixel(x, y));
+		let [red, green, blue, _] = actual;
+		assert!(green.abs_diff(red) <= 2 && blue.abs_diff(red) <= 2, "no red reaches in at ({x}, {y}): {actual:?}");
+		assert!(expected.iter().zip(actual).all(|(&a, b)| a.abs_diff(b) <= 2), "at ({x}, {y}): {actual:?} against {expected:?}");
+	}
+}
+
+#[test]
+fn svgs_blur_images_of_what_lies_beneath_glass_cut_by_the_faces_a_branching_clipping_mask_fills() {
+	use core_types::list::{ATTR_CURVE_TYPE, ATTR_ID, ATTR_PATHS, Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY_FILL, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::vector_types::vector::{CurveType, Path, PointId, SegmentId};
+	use graphic_types::{Effect, EffectOperation, Graphic, Vector, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	let Some(executor) = executor() else { return };
+
+	// A diamond in a 64 unit square, its walls separate segments branching at every point, so it fills its five faces rather than its contours
+	let corners_and_midpoints = [(0., 0.), (64., 0.), (64., 64.), (0., 64.), (32., 0.), (64., 32.), (32., 64.), (0., 32.)];
+	let walls = [(0, 4), (1, 4), (1, 5), (2, 5), (2, 6), (3, 6), (3, 7), (0, 7), (4, 5), (5, 6), (6, 7), (4, 7)];
+	let mut mesh = Vector::default();
+	let mut point_id = PointId::ZERO;
+	for (index, (x, y)) in corners_and_midpoints.into_iter().enumerate() {
+		mesh.0.push(Item::new_from_element(DVec2::new(x, y)));
+		mesh.0.set_attribute(ATTR_ID, index, point_id.next_id());
+	}
+	let mut paths = List::new();
+	let mut segment_id = SegmentId::ZERO;
+	for (start, end) in walls {
+		let mut path = Path::from_references([start, end]);
+		path.0.set_attribute(ATTR_ID, 0, segment_id.next_id());
+		paths.push(Item::new_from_element(path).with_attribute(ATTR_CURVE_TYPE, CurveType::Linear));
+	}
+	let base = Item::new_from_element(mesh)
+		.with_attribute(ATTR_PATHS, paths)
+		.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(32.)));
+
+	// The mesh clipping a group of red filling the render and two overlapping panes of glass of no fill inside the square
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let glass = |min: DVec2, size: DVec2| {
+		let mut glass = image(GraphicColor::WHITE, min, size).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 6.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		glass
+	};
+	let mut clipped = List::new_from_item(image(GraphicColor::RED, DVec2::ZERO, DVec2::splat(128.)));
+	clipped.push(glass(DVec2::new(44., 52.), DVec2::new(40., 24.)));
+	clipped.push(glass(DVec2::new(40., 48.), DVec2::new(48., 32.)));
+	let group = Item::new_from_element(Graphic::RasterCPUList(clipped)).with_attribute(ATTR_CLIPPING_MASK, true);
+	let graphic = Graphic::GraphicList(
+		[
+			Item::new_from_element(Graphic::VectorList(List::new_from_item(base))),
+			Item::new_from_element(Graphic::Graphic(Box::new(group))),
+		]
+		.into_iter()
+		.collect(),
+	);
+
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	graphic.render_svg(&mut svg, &export);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: UVec2::splat(128),
+		..Default::default()
+	};
+	let (placement, image_size, image_pixels) = {
+		let _turn = take_turn();
+		let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+		let [(placement, texture)] = &rendered[..] else {
+			panic!("expected one image, got {}", rendered.len())
+		};
+		(placement.clone(), UVec2::new(texture.width(), texture.height()), executor.read_texture_pixels(texture).unwrap())
+	};
+	let image_pixel = |x: u32, y: u32| {
+		let user = placement.user_to_document.inverse().transform_point2(DVec2::new(x as f64 + 0.5, y as f64 + 0.5));
+		let texel = (placement.transform.inverse().transform_point2(user) * image_size.as_dvec2()).floor().as_uvec2();
+		let start = ((texel.y * image_size.x + texel.x) * 4) as usize;
+		<[u8; 4]>::try_from(&image_pixels[start..start + 4]).unwrap()
+	};
+
+	// The image of what lies beneath the upper pane holds the red within every face and across the walls between them, and nothing past the square
+	for (x, y) in [(64, 64), (36, 36), (92, 36), (36, 92), (92, 92), (64, 40), (88, 64), (47, 48), (79, 48), (48, 79), (79, 79)] {
+		assert_eq!(image_pixel(x, y), [255, 0, 0, 255], "within the faces at ({x}, {y})");
+	}
+	for (x, y) in [(26, 64), (64, 31), (101, 64)] {
+		assert_eq!(image_pixel(x, y)[3], 0, "past the square at ({x}, {y})");
+	}
+}
+
+#[test]
+fn svgs_blur_images_of_what_lies_beneath_glass_cut_by_the_union_of_shapes_a_clipping_mask_fills_whatever_their_windings() {
+	use core_types::list::{ATTR_CURVE_TYPE, ATTR_ID, ATTR_PATHS, Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY_FILL, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::vector_types::vector::{CurveType, Path, PointId, SegmentId};
+	use graphic_types::{Effect, EffectOperation, Graphic, Vector, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	let Some(executor) = executor() else { return };
+
+	// Two triangles from the origin, crossing as one loop through their shared corners, a spur making the vector branch, and a rectangle inside the lower lobe.
+	// Its faces' windings cancel within the rectangle, which SVG still fills, filling each face apart.
+	let points = [(0., 0.), (10., 10.), (0., 10.), (6., 0.), (0., -2.), (2., 0.5), (4., 0.5), (4., 1.5), (2., 1.5)];
+	let paths: [&[u32]; 4] = [&[0, 1, 2], &[0, 3, 2], &[0, 4], &[5, 6, 7, 8, 5]];
+	let mut vector = Vector::default();
+	let mut point_id = PointId::ZERO;
+	for (index, (x, y)) in points.into_iter().enumerate() {
+		vector.0.push(Item::new_from_element(DVec2::new(x, y)));
+		vector.0.set_attribute(ATTR_ID, index, point_id.next_id());
+	}
+	let mut path_list = List::new();
+	let mut segment_id = SegmentId::ZERO;
+	for references in paths {
+		let mut path = Path::from_references(references.iter().copied());
+		for span in 0..references.len() - 1 {
+			path.0.set_attribute(ATTR_ID, span, segment_id.next_id());
+		}
+		path_list.push(Item::new_from_element(path).with_attribute(ATTR_CURVE_TYPE, CurveType::Linear));
+	}
+	let placement = DAffine2::from_translation(DVec2::new(24., 32.)) * DAffine2::from_scale(DVec2::splat(8.));
+	let base = Item::new_from_element(vector).with_attribute(ATTR_PATHS, path_list).with_attribute(ATTR_TRANSFORM, placement);
+
+	// It clips a group of red left of x = 60 and blue right of it, glass of no fill over the rectangle and that border, and larger glass over all of it
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let glass = |min: DVec2, size: DVec2| {
+		let mut glass = image(GraphicColor::WHITE, min, size).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 6.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		glass
+	};
+	let mut clipped = List::new_from_item(image(GraphicColor::RED, DVec2::ZERO, DVec2::new(60., 128.)));
+	clipped.push(image(GraphicColor::BLUE, DVec2::new(60., 0.), DVec2::new(68., 128.)));
+	clipped.push(glass(DVec2::new(40., 32.), DVec2::new(32., 16.)));
+	clipped.push(glass(DVec2::new(16., 16.), DVec2::new(96., 96.)));
+	let group = Item::new_from_element(Graphic::RasterCPUList(clipped)).with_attribute(ATTR_CLIPPING_MASK, true);
+	let graphic = Graphic::GraphicList(
+		[
+			Item::new_from_element(Graphic::VectorList(List::new_from_item(base))),
+			Item::new_from_element(Graphic::Graphic(Box::new(group))),
+		]
+		.into_iter()
+		.collect(),
+	);
+
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	graphic.render_svg(&mut svg, &export);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: UVec2::splat(128),
+		..Default::default()
+	};
+	let (image_placement, image_size, image_pixels) = {
+		let _turn = take_turn();
+		let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+		let [(image_placement, texture)] = &rendered[..] else {
+			panic!("expected one image, got {}", rendered.len())
+		};
+		(image_placement.clone(), UVec2::new(texture.width(), texture.height()), executor.read_texture_pixels(texture).unwrap())
+	};
+	let image_pixel = |shape_point: (f64, f64)| {
+		let point = placement.transform_point2(DVec2::new(shape_point.0, shape_point.1));
+		let user = image_placement.user_to_document.inverse().transform_point2(point);
+		let texel = (image_placement.transform.inverse().transform_point2(user) * image_size.as_dvec2()).floor().as_uvec2();
+		let start = ((texel.y * image_size.x + texel.x) * 4) as usize;
+		<[u8; 4]>::try_from(&image_pixels[start..start + 4]).unwrap()
+	};
+
+	// The image of what lies beneath the upper pane covers the rectangle, both lobes, and the triangles' contours, and nothing past them
+	for shape_point in [(3., 1.), (5., 0.5), (3., 8.), (1., 5.)] {
+		assert_eq!(image_pixel(shape_point)[3], 255, "covered at {shape_point:?}: {:?}", image_pixel(shape_point));
+	}
+	for shape_point in [(8., 3.), (9., 1.), (-1., 5.)] {
+		assert_eq!(image_pixel(shape_point)[3], 0, "past every shape at {shape_point:?}: {:?}", image_pixel(shape_point));
+	}
+
+	// The lower pane still read what lies beneath it there, blurring the border between red and blue
+	let [red, _, blue, _] = image_pixel((4.5, 1.));
+	assert!(red > 60 && blue > 60, "the border blurs within the lower pane: {:?}", image_pixel((4.5, 1.)));
+}
+
+/// The alphas at x = 39, 40, and 41 of the image an SVG blurs of what lies beneath the uppermost of four panes of glass beside a stripe from x = 40 to 40.5,
+/// in a group of red the `bases` clip, or `None` without a GPU. The three panes beneath each read what lies beneath them as the image renders.
+fn alphas_across_a_thin_clip_beneath_glass(bases: core_types::list::List<graphic_types::Vector>) -> Option<[u8; 3]> {
+	use core_types::list::{Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY_FILL, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	let executor = executor()?;
+
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let mut clipped = List::new_from_item(image(GraphicColor::RED, DVec2::ZERO, DVec2::splat(128.)));
+	for _ in 0..4 {
+		let mut glass = image(GraphicColor::WHITE, DVec2::new(44., 24.), DVec2::new(16., 80.)).with_attribute(ATTR_OPACITY_FILL, 0_f64);
+		let blur = EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		};
+		stamp_effect(&mut glass, Effect::new(&blur));
+		clipped.push(glass);
+	}
+	let group = Item::new_from_element(Graphic::RasterCPUList(clipped)).with_attribute(ATTR_CLIPPING_MASK, true);
+	let graphic = Graphic::GraphicList(
+		[Item::new_from_element(Graphic::VectorList(bases)), Item::new_from_element(Graphic::Graphic(Box::new(group)))]
+			.into_iter()
+			.collect(),
+	);
+
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	graphic.render_svg(&mut svg, &export);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: UVec2::splat(128),
+		..Default::default()
+	};
+	let _turn = take_turn();
+	let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+	let [.., (placement, texture)] = &rendered[..] else { panic!("expected an image") };
+	assert_eq!(rendered.len(), 3, "each pane above the lowest blurs an image of what lies beneath it");
+	let (image_size, image_pixels) = (UVec2::new(texture.width(), texture.height()), executor.read_texture_pixels(texture).unwrap());
+	let alpha = |x: u32| {
+		let user = placement.user_to_document.inverse().transform_point2(DVec2::new(x as f64 + 0.5, 64.5));
+		let texel = (placement.transform.inverse().transform_point2(user) * image_size.as_dvec2()).floor().as_uvec2();
+		image_pixels[((texel.y * image_size.x + texel.x) * 4 + 3) as usize]
+	};
+	Some([alpha(39), alpha(40), alpha(41)])
+}
+
+/// A stripe half a pixel wide, from x = 40 to 40.5.
+fn thin_stripe() -> core_types::list::Item<graphic_types::Vector> {
+	use vello_gpu::kurbo::Shape;
+
+	graphic_types::Vector::item_from_bezpath(&Rect::new(40., 16., 40.5, 112.).to_path(0.1))
+}
+
+#[test]
+fn svgs_blur_images_of_what_lies_beneath_glass_keeping_a_thin_clip_partly_covered_through_every_read() {
+	use vello_gpu::kurbo::Shape;
+
+	// The stripe with a square elsewhere, which unite into one outline
+	let square = graphic_types::Vector::item_from_bezpath(&Rect::new(80., 40., 100., 60.).to_path(0.1));
+	let Some(alphas) = alphas_across_a_thin_clip_beneath_glass([thin_stripe(), square].into_iter().collect()) else {
+		return;
+	};
+
+	// The stripe covers half its pixel however many times the panes beneath read what lies beneath them
+	let [left, middle, right] = alphas;
+	assert!(left == 0 && middle.abs_diff(128) <= 2 && right == 0, "{alphas:?}");
+}
+
+#[test]
+fn svgs_blur_images_of_what_lies_beneath_glass_cut_by_coincident_thin_clipping_shapes_as_by_one() {
+	let Some(alphas) = alphas_across_a_thin_clip_beneath_glass([thin_stripe(), thin_stripe()].into_iter().collect()) else {
+		return;
+	};
+
+	// Two coincident stripes cover half the pixel, as one does, rather than adding up to all of it
+	let [left, middle, right] = alphas;
+	assert!(left == 0 && middle.abs_diff(128) <= 2 && right == 0, "{alphas:?}");
+}
+
+#[test]
+fn svg_blend_ifs_in_the_viewport_read_what_lies_beneath_as_displayed_and_as_later_blend_ifs_read_it() {
+	use core_types::list::{Item, List};
+	use core_types::transform::Footprint;
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Appearance, Coverage, Effect, EffectOperation, Graphic, Vector, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+	use vello_gpu::kurbo::Shape;
+
+	let Some(executor) = executor() else { return };
+
+	// A white image the viewport draws through a canvas, then a black square and a red one over it, each hidden by Blend If where light tones lie beneath
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray.range_end = 40.;
+	ranges.underlying.gray.falloff_end = 60.;
+	let square = |color: GraphicColor| {
+		let mut square = Vector::item_from_bezpath(&Rect::new(32., 32., 96., 96.).to_path(0.1));
+		square.set_attribute(
+			core_types::list::ATTR_APPEARANCE,
+			Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))),
+		);
+		stamp_effect(&mut square, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+		Item::new_from_element(Graphic::VectorList(List::new_from_item(square)))
+	};
+	let white = Item::new_from_element(Raster::new_cpu(Image::new(1, 1, GraphicColor::WHITE))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(128.)));
+	let white = Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(white)));
+	let graphic = |items: Vec<Item<Graphic>>| Graphic::GraphicList(items.into_iter().collect());
+
+	let mut svg = SvgRender::new();
+	graphic(vec![white.clone(), square(GraphicColor::BLACK), square(GraphicColor::RED)]).render_svg(&mut svg, &RenderParams::default());
+	let size = UVec2::splat(128);
+	let footprint = Footprint {
+		transform: DAffine2::IDENTITY,
+		resolution: size,
+		..Default::default()
+	};
+	let read = {
+		let _turn = take_turn();
+		let rendered = executor.render_deferred_svg_images(&svg.deferred_images, footprint);
+		assert_eq!(rendered.len(), 2, "each square's mask reads an image of what lies beneath it");
+		rendered
+			.iter()
+			.map(|(placement, texture)| {
+				let pixels = executor.read_texture_pixels(texture).unwrap();
+				let user = placement.user_to_document.inverse().transform_point2(DVec2::splat(64.5));
+				let texel = (placement.transform.inverse().transform_point2(user) * DVec2::new(texture.width() as f64, texture.height() as f64)).floor();
+				let start = ((texel.y as u32 * texture.width() + texel.x as u32) * 4) as usize;
+				<[u8; 4]>::try_from(&pixels[start..start + 4]).unwrap()
+			})
+			.collect::<Vec<_>>()
+	};
+
+	// The GPU's own render, where the black square is hidden over white
+	let displayed = graphic(vec![white, square(GraphicColor::BLACK)]);
+	let Some(pixels) = render(size, |scene| displayed.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The black square's mask reads the white the canvas displays, rather than a stand-in for it, and the red square's reads the black one hidden over it, as displayed
+	assert_eq!(read[0], [255, 255, 255, 255], "the black square reads white beneath it");
+	assert_eq!(pixel(&pixels, size, 64, 64), [255, 255, 255, 255], "the black square is hidden over white");
+	assert!(read[1].iter().zip(pixel(&pixels, size, 64, 64)).all(|(&a, b)| a.abs_diff(b) <= 2), "the red square reads {:?}", read[1]);
+}
+
+#[test]
+fn background_blurs_in_a_clip_read_what_lies_beneath_them_only_inside_an_offscreen_render() {
+	use core_types::list::{ATTR_EFFECTS, Item, List};
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY, ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Effects, Graphic, MaskMode, linked_to_content, stamp_effect};
+	use rendering::{Render, RenderParams, RenderSvgSegmentList, SvgRender};
+
+	let image = |color: GraphicColor, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let blur = |radius: f64| EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius,
+		box_blur: false,
+		gamma: false,
+	};
+
+	// A white image, then white glass overhanging its right edge, softened by a blur that keeps its background blur in a clip, or the same without the background blur
+	let images = |with_background_blur: bool| {
+		let mut overhanging = image(GraphicColor::WHITE, DVec2::new(24., 16.), DVec2::new(20., 32.));
+		if with_background_blur {
+			let background_blur = EffectOperation::BackgroundBlur {
+				radius: 4.,
+				box_blur: false,
+				gamma: false,
+			};
+			stamp_effect(&mut overhanging, Effect::new(&background_blur));
+		}
+		stamp_effect(&mut overhanging, Effect::new(&blur(4.)));
+
+		let mut images = List::new_from_item(image(GraphicColor::WHITE, DVec2::splat(8.), DVec2::new(24., 48.)));
+		images.push(overhanging);
+		Graphic::RasterCPUList(images)
+	};
+
+	// The images as the clipping base itself, then nested in a render of their own inside it: of a group with an effect kept in the clip, of a faded group, and of a mask's graphic
+	let bases = |with_background_blur: bool| {
+		let masked_placement = DAffine2::from_scale(DVec2::splat(64.));
+		let mut masked = image(GraphicColor::WHITE, DVec2::ZERO, DVec2::splat(64.));
+		let mask = EffectOperation::Mask {
+			mask: linked_to_content(images(with_background_blur), masked_placement),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		};
+		stamp_effect(&mut masked, Effect::new(&mask));
+		let faded = Item::new_from_element(images(with_background_blur)).with_attribute(ATTR_OPACITY, 0.5_f64);
+
+		[
+			("directly", Item::new_from_element(images(with_background_blur))),
+			(
+				"in a group with a blur",
+				Item::new_from_element(images(with_background_blur)).with_attribute(ATTR_EFFECTS, Effects::from_operations([blur(1.)])),
+			),
+			("in a faded group", Item::new_from_element(Graphic::GraphicList(List::new_from_item(faded)))),
+			("in a mask's graphic", Item::new_from_element(Graphic::RasterCPU(Box::new(masked)))),
+		]
+	};
+
+	// The base is hidden by its opacity, which its clip doesn't take, so a red square clipped to it shows only as much as the clip covers
+	let clipped_scene = |base: Item<Graphic>| {
+		let red = image(GraphicColor::RED, DVec2::ZERO, DVec2::splat(64.)).with_attribute(ATTR_CLIPPING_MASK, true);
+		let clipped = Item::new_from_element(Graphic::RasterCPU(Box::new(red)));
+		Graphic::GraphicList([base.with_attribute(ATTR_OPACITY, 0_f64), clipped].into_iter().collect())
+	};
+
+	let size = UVec2::splat(64);
+	for ((case, base), (_, base_without_background_blur)) in bases(true).into_iter().zip(bases(false)) {
+		let nested = case != "directly";
+
+		// In SVG, the glass copies what lies beneath it where the base is drawn, and in the clip only where it's nested
+		let mut svg = SvgRender::new();
+		let export = RenderParams {
+			for_export: true,
+			..Default::default()
+		};
+		clipped_scene(base.clone()).render_svg(&mut svg, &export);
+		let copies = format!("{}{}", svg.svg_defs, svg.svg.to_svg_string()).matches(r##"<use href="#backdrop-"##).count();
+		assert_eq!(copies, 1 + nested as usize, "with the glass {case}, SVG copies what lies beneath it {copies} times");
+
+		// On the GPU, a copy adds to the clip just past the image's right edge, where the blur softens the glass's top edge
+		let clip_coverage = |base: Item<Graphic>| {
+			let graphic = clipped_scene(base);
+			render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())).map(|pixels| pixel(&pixels, size, 32, 16)[3])
+		};
+		let (Some(with_background_blur), Some(without_background_blur)) = (clip_coverage(base), clip_coverage(base_without_background_blur)) else {
+			continue;
+		};
+		let message = format!("with the glass {case}, the GPU's clip covers {with_background_blur} with its background blur and {without_background_blur} without it");
+		match nested {
+			true => assert!(with_background_blur >= without_background_blur + 10, "{message}"),
+			false => assert!(with_background_blur.abs_diff(without_background_blur) <= 1, "{message}"),
+		}
+	}
+}
+
+#[test]
+fn background_blurs_read_past_the_edges_of_the_render() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 8.,
+		box_blur: false,
+		gamma: false,
+	}]);
+
+	// Stripes beneath a square crossing the right edge of the narrower render, which reads the stripes past that edge
+	let draw = |scene: &mut VelloSceneBuilder| {
+		for stripe in 0..16 {
+			let color = if stripe % 2 == 0 { Color::from_rgb8(255, 0, 0) } else { Color::from_rgb8(0, 0, 255) };
+			scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(stripe as f64 * 8., 0., stripe as f64 * 8. + 8., 64.));
+		}
+		let square = Rect::new(16., 16., 112., 48.);
+		scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(square), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &square)
+		});
+	};
+	let (narrow, wide) = (UVec2::new(64, 64), UVec2::new(128, 64));
+	let (Some(narrow_pixels), Some(wide_pixels)) = (render(narrow, draw), render(wide, draw)) else {
+		return;
+	};
+
+	// The narrower render's edge matches the wider render's same pixels
+	for x in 56..64 {
+		let (narrow_pixel, wide_pixel) = (pixel(&narrow_pixels, narrow, x, 32), pixel(&wide_pixels, wide, x, 32));
+		assert!(narrow_pixel.iter().zip(wide_pixel).all(|(&a, b)| a.abs_diff(b) <= 2), "at {x}: {narrow_pixel:?} against {wide_pixel:?}");
+	}
+}
+
+#[test]
+fn background_blurs_reading_past_the_edges_of_the_render_carry_out_their_effects_once() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 8.,
+		box_blur: false,
+		gamma: false,
+	}]);
+	let glass = Rect::new(64., 48., 160., 80.);
+
+	// How many times a render of `size` draws the glass, and the effect passes it draws
+	let effects_drawn = |size: UVec2| {
+		let executor = executor()?;
+		let _turn = take_turn();
+		let take_drawn_passes = || std::mem::take(&mut executor.inner.document_canvas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effect_textures.drawn_passes);
+		take_drawn_passes();
+
+		let mut glass_drawn = 0;
+		let mut draw = |scene: &mut VelloSceneBuilder| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(0., 0., 112., 128.));
+			scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &Rect::new(112., 0., 256., 128.));
+			scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+				glass_drawn += 1;
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+			});
+		};
+		executor.render_vello(size, DAffine2::IDENTITY, &mut draw).unwrap_or_else(|error| panic!("Render failed: {error}"));
+		Some((glass_drawn, take_drawn_passes()))
+	};
+
+	// Glass crossing the right edge of the narrower render, and lying with its whole reach inside the wider one
+	let (Some(narrow), Some(wide)) = (effects_drawn(UVec2::new(128, 128)), effects_drawn(UVec2::new(256, 128))) else {
+		return;
+	};
+
+	// The narrower render carries out the blur once, in a render grown to read past its edge, as the wider one does at its own size
+	assert_eq!(wide.0, 1);
+	assert!(!wide.1.is_empty());
+	assert_eq!(narrow, wide);
+}
+
+#[test]
+fn background_blurs_beside_effects_reading_their_whole_frame_read_only_their_own_reach_past_the_render() {
+	use glam::DVec2;
+	use graphic_types::{EffectOperation, Effects};
+
+	// Glass reaching far left of the render, with a twirl that reads across the whole of an ellipse within its frame
+	let glass = Rect::new(-300., 0., 64., 64.);
+	let frame = DAffine2::from_translation(DVec2::new(-300., 0.)) * DAffine2::from_scale(DVec2::new(364., 64.));
+	let effects = Effects::from_operations([
+		EffectOperation::BackgroundBlur {
+			radius: 2.,
+			box_blur: false,
+			gamma: false,
+		},
+		EffectOperation::Twirl {
+			angle: 90.,
+			transform: frame * DAffine2::from_translation(DVec2::splat(0.5)),
+		},
+	]);
+
+	let mut widths = Vec::new();
+	let draw = |scene: &mut VelloSceneBuilder| {
+		widths.push(scene.width());
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 0, 0), None, &Rect::new(-400., 0., 64., 64.));
+		scene.draw_effects(
+			&effects,
+			0.,
+			1.,
+			BlendMode::Normal,
+			true,
+			Some(glass),
+			DAffine2::IDENTITY,
+			Some((frame, 0.)),
+			&mut |_, _| {},
+			&mut |scene| scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass),
+		);
+	};
+	if render(UVec2::new(64, 64), draw).is_none() {
+		return;
+	}
+
+	// The blur reads three times its radius past the render, so a render grown to read what lies there needs no more
+	assert!(widths.iter().all(|&width| width <= 64 + 2 * 6), "{widths:?}");
+}
+
+#[test]
+fn background_blurs_out_of_reach_of_the_render_leave_it_at_its_own_size() {
+	use glam::DVec2;
+	use graphic_types::{EffectOperation, Effects};
+
+	let background_blur = |box_blur| EffectOperation::BackgroundBlur { radius: 2., box_blur, gamma: false };
+	let shadow = drop_shadow(core_types::Color::BLACK, DVec2::new(-100., 0.), 0., 0.);
+
+	// Glass farther past the right edge than its blur reaches, kept in the region by a turned frame's bounding box or by a shadow reaching farther
+	let cases = [
+		("turned", DAffine2::from_angle(45_f64.to_radians()), vec![background_blur(true)], Rect::new(170., 59., 180., 69.)),
+		("beside a shadow", DAffine2::IDENTITY, vec![background_blur(false), shadow], Rect::new(308., 16., 408., 48.)),
+	];
+
+	for (name, effect_space, operations, glass) in cases {
+		let effects = Effects::from_operations(operations);
+		let mut widths = Vec::new();
+		let draw = |scene: &mut VelloSceneBuilder| {
+			widths.push(scene.width());
+			scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(0., 0., 512., 128.));
+			scene.draw_effects(&effects, 0., 1., BlendMode::Normal, true, Some(glass), effect_space, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+			});
+		};
+		if render(UVec2::new(128, 128), draw).is_none() {
+			return;
+		}
+
+		// No pixel in view reads what lies beneath the glass, so the scene is drawn once, at its own size
+		assert_eq!(widths, [128], "{name}");
+	}
+}
+
+#[test]
+fn background_blurs_over_other_background_blurs_read_through_them_past_the_edges_of_the_render() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 8.,
+		box_blur: false,
+		gamma: false,
+	}]);
+
+	// Red to the left of x = 88 and blue to the right, beneath three panes of glass crossing the right edge of the narrower render.
+	// Each pane reads the blurs of the panes beneath it, which read past its own reach in turn.
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(-200., 0., 88., 64.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &Rect::new(88., 0., 400., 64.));
+		let glass = Rect::new(16., 16., 240., 48.);
+		for _ in 0..3 {
+			scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+			});
+		}
+	};
+	let (narrow, wide) = (UVec2::new(64, 64), UVec2::new(256, 64));
+	let (Some(narrow_pixels), Some(wide_pixels)) = (render(narrow, draw), render(wide, draw)) else {
+		return;
+	};
+
+	// The narrower render's edge matches the wider render's same pixels, where the blue reaches through the panes
+	assert!(pixel(&wide_pixels, wide, 63, 32)[2] > 10, "{:?}", pixel(&wide_pixels, wide, 63, 32));
+	for x in 56..64 {
+		let (narrow_pixel, wide_pixel) = (pixel(&narrow_pixels, narrow, x, 32), pixel(&wide_pixels, wide, x, 32));
+		assert!(narrow_pixel.iter().zip(wide_pixel).all(|(&a, b)| a.abs_diff(b) <= 2), "at {x}: {narrow_pixel:?} against {wide_pixel:?}");
+	}
+}
+
+#[test]
+fn background_blurs_reading_farther_past_the_render_than_a_texture_holds_render_it_at_its_own_size() {
+	use graphic_types::{EffectOperation, Effects};
+
+	// A radius reaching so far past the render that twice its reach overflows the pixels a size can count
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 715_827_883.,
+		box_blur: false,
+		gamma: false,
+	}]);
+
+	let mut widths = Vec::new();
+	let draw = |scene: &mut VelloSceneBuilder| {
+		widths.push(scene.width());
+		scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(0., 0., 64., 64.));
+		let glass = Rect::new(32., 16., 96., 48.);
+		scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+		});
+	};
+	let size = UVec2::new(64, 64);
+	let Some(pixels) = render(size, draw) else { return };
+
+	// The scene is drawn once, at its own size, and what lies outside the glass is drawn as it is
+	assert_eq!(widths, [64]);
+	assert_eq!(pixel(&pixels, size, 16, 32), [255, 0, 0, 255]);
+}
+
+#[test]
+fn renders_grow_by_their_apron_only_while_they_fit_a_texture() {
+	let size = UVec2::new(64, 32);
+	assert_eq!(super::grown_render_size(size, 0, 16_384), None);
+	assert_eq!(super::grown_render_size(size, 8, 16_384), Some(UVec2::new(80, 48)));
+	assert_eq!(super::grown_render_size(size, 8160, 16_384), Some(UVec2::new(16_384, 16_352)));
+	assert_eq!(super::grown_render_size(size, 8161, 16_384), None);
+
+	// Aprons too wide to count twice, or to add to the size, don't fit either
+	assert_eq!(super::grown_render_size(size, 2_147_483_649, 16_384), None);
+	assert_eq!(super::grown_render_size(size, u32::MAX / 2, 16_384), None);
+}
+
+#[test]
+fn background_box_blurs_turn_their_square_with_their_effect_space() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(128, 128);
+	let glass = Rect::new(16., 16., 112., 112.);
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 6.,
+		box_blur: true,
+		gamma: false,
+	}]);
+
+	// Red to the left of x = 64 and blue to the right, beneath glass of no fill with its effect space turned, and no other box blur beside it
+	let render_turned = |degrees: f64| {
+		render(size, |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(0., 0., 64., 128.));
+			scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &Rect::new(64., 0., 128., 128.));
+			let effect_space = DAffine2::from_angle(degrees.to_radians());
+			scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), effect_space, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+			});
+		})
+	};
+	let (Some(upright), Some(turned)) = (render_turned(0.), render_turned(45.)) else { return };
+
+	// Seven pixels from the border, an upright square's half width of 6 stops short of it, while a square turned 45° reaches across it with its corner
+	assert_eq!(pixel(&upright, size, 57, 64), [255, 0, 0, 255]);
+	let [red, _, blue, alpha] = pixel(&turned, size, 57, 64);
+	assert!(red > 200 && blue > 20 && alpha == 255, "{:?}", pixel(&turned, size, 57, 64));
+}
+
+#[test]
+fn background_box_blurs_reach_only_their_half_width_at_any_radius() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(256, 32);
+	let glass = Rect::new(0., 0., 256., 32.);
+
+	// Red to the left of x = 128 and blue to the right, beneath glass covering the render, blurred directly and, past 24 pixels, by running sums
+	for radius in [6_u32, 40] {
+		let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+			radius: radius as f64,
+			box_blur: true,
+			gamma: false,
+		}]);
+		let Some(pixels) = render(size, |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(0., 0., 128., 32.));
+			scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &Rect::new(128., 0., 256., 32.));
+			scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+			});
+		}) else {
+			return;
+		};
+
+		// Two pixels past its half width from the border, the box reads only red, and two pixels within it, some blue
+		assert_eq!(pixel(&pixels, size, 128 - radius - 2, 16), [255, 0, 0, 255], "radius {radius}");
+		assert!(pixel(&pixels, size, 128 - radius + 2, 16)[2] > 0, "radius {radius}: {:?}", pixel(&pixels, size, 128 - radius + 2, 16));
+	}
+}
+
+#[test]
+fn background_box_blurs_turned_by_their_effect_space_read_their_turned_square_past_the_edges_of_the_render() {
+	use graphic_types::{EffectOperation, Effects};
+
+	let blur = Effects::from_operations([EffectOperation::BackgroundBlur {
+		radius: 40.,
+		box_blur: true,
+		gamma: false,
+	}]);
+	let effect_space = DAffine2::from_angle(45_f64.to_radians());
+
+	// Red to the left of x = 174 and blue to the right, beneath glass crossing the right edge of the narrower render.
+	// Its box turned 45° reaches the blue from that edge with a corner about 57 pixels out, farther than the 41 it reaches unturned.
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, RED, None, &Rect::new(-200., -200., 174., 400.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &Rect::new(174., -200., 600., 400.));
+		let glass = Rect::new(0., 0., 256., 128.);
+		scene.draw_effects(&blur, 0., 1., BlendMode::Normal, true, Some(glass), effect_space, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &glass)
+		});
+	};
+	let (narrow, wide) = (UVec2::new(128, 128), UVec2::new(384, 128));
+	let (Some(narrow_pixels), Some(wide_pixels)) = (render(narrow, draw), render(wide, draw)) else {
+		return;
+	};
+
+	// The narrower render's edge matches the wider render's same pixels, where the blue reaches into the turned square's corner
+	assert!(pixel(&wide_pixels, wide, 127, 64)[2] > 10, "{:?}", pixel(&wide_pixels, wide, 127, 64));
+	for x in 120..128 {
+		let (narrow_pixel, wide_pixel) = (pixel(&narrow_pixels, narrow, x, 64), pixel(&wide_pixels, wide, x, 64));
+		assert!(narrow_pixel.iter().zip(wide_pixel).all(|(&a, b)| a.abs_diff(b) <= 2), "at {x}: {narrow_pixel:?} against {wide_pixel:?}");
+	}
 }
 
 #[test]
@@ -2053,21 +3300,28 @@ fn the_part_through_the_fill_shows_over_what_lies_beneath_the_content_in_its_lay
 
 	let size = UVec2::new(64, 64);
 	let (backdrop, content, glow) = ([0.2, 0.3, 0.9], [1., 0.5, 0.], [1., 1., 0.75]);
+	let background_blur = EffectOperation::BackgroundBlur {
+		radius: 4.,
+		box_blur: false,
+		gamma: false,
+	};
 	let mut shadow = drop_shadow(core_types::Color::BLACK.with_alpha(0.75), DVec2::ZERO, 0., 0.);
 	if let EffectOperation::DropShadow { knockout, .. } = &mut shadow {
 		*knockout = false;
 	}
 
-	// Content at 30% fill over a shadow it doesn't knock out, with a screen glow over the content
-	let effects = vec![shadow, color_overlay(glow, BlendMode::Screen, 0.75)];
-	let Some(pixels) = render_square_over_backdrop(effects, 0.3, 1., BlendMode::Normal, Some(opaque(backdrop)), opaque(content), 16., 48., size) else {
-		return;
-	};
+	// Glass at 30% fill over the blurred backdrop (uniform here), and content over a shadow it doesn't knock out, each with a screen glow over the content
+	for (beneath, shown_beneath) in [(background_blur, backdrop), (shadow, mix_channels(backdrop, [0.; 3], 0.75))] {
+		let effects = vec![beneath.clone(), color_overlay(glow, BlendMode::Screen, 0.75)];
+		let Some(pixels) = render_square_over_backdrop(effects, 0.3, 1., BlendMode::Normal, Some(opaque(backdrop)), opaque(content), 16., 48., size) else {
+			return;
+		};
 
-	let expected = interior_over(mix_channels(backdrop, [0.; 3], 0.75), content, 0.3, &[(BlendMode::Screen, glow, 0.75)]);
-	let actual = pixel(&pixels, size, 32, 32);
-	let close = actual.iter().zip(expected).all(|(&actual, expected)| (actual as f32 - expected * 255.).abs() <= 3.);
-	assert!(close, "{actual:?} against {:?}", expected.map(|channel| channel * 255.));
+		let expected = interior_over(shown_beneath, content, 0.3, &[(BlendMode::Screen, glow, 0.75)]);
+		let actual = pixel(&pixels, size, 32, 32);
+		let close = actual.iter().zip(expected).all(|(&actual, expected)| (actual as f32 - expected * 255.).abs() <= 3.);
+		assert!(close, "over {beneath:?}: {actual:?} against {:?}", expected.map(|channel| channel * 255.));
+	}
 }
 
 #[test]
@@ -2901,7 +4155,7 @@ fn cpu_evaluated_effects_match_the_gpu_passes() {
 		vec![blur(2., false, false), edges_only(200., 0.)],
 		vec![blur(2., false, false), unsharp(150., 0., 0.)],
 	]);
-	let noise = |amount, distribution, monochromatic| EffectOperation::AddNoise {
+	let noise = |amount, distribution, monochromatic| EffectOperation::Speckle {
 		amount,
 		distribution,
 		monochromatic,
@@ -3115,7 +4369,7 @@ fn gpu_adjusted_texels(run: &[graphic_types::Adjustment], texels: &[[half::f16; 
 	let effects = Effects::from_operations(run.iter().cloned().map(EffectOperation::Adjustment));
 	let mut textures = crate::vello_effects::EffectTextures::default();
 	let layers = graphic_types::effect_layers::EffectLayers::plan(&effects, core_types::blending::BlendMode::Normal, fill, false);
-	let results = effect_passes.apply(device, &queue, &mut textures, &content, &effects, &layers, fill, 1., DAffine2::IDENTITY, None, &[], None);
+	let results = effect_passes.apply(device, &queue, &mut textures, &content, &effects, &layers, fill, 1., DAffine2::IDENTITY, None, &[], None, None);
 	let (adjusted, _) = results.into_iter().next().expect("the adjustments draw one layer");
 	drop(queue);
 
@@ -3467,10 +4721,10 @@ fn gpu_color_adjustments_match_the_cpu_kernels() {
 	];
 	let mut runs: Vec<(String, Vec<Adjustment>)> = runs.into_iter().map(|(name, adjustment)| (name.to_string(), vec![adjustment])).collect();
 
-	// Every blend mode, overlaying an opaque color and a translucent one, each with channels summing to what no test color's do, which Darker Color and Lighter Color compare
+	// Every blend mode, overlaying an opaque color and a translucent one, each with a luma apart from every test color's, which Darker Color and Lighter Color compare, and off Hard Mix's steep ramp over them
 	for blend_mode in BlendMode::list().into_iter().flatten().chain(&[BlendMode::Erase, BlendMode::Restore, BlendMode::MultiplyAlpha]) {
 		for (color, opacity) in [
-			(Color::from_gamma_srgb_channels(0.9, 0.453, 0.2, 1.), 70.),
+			(Color::from_gamma_srgb_channels(0.9, 0.462, 0.239, 1.), 70.),
 			(Color::from_gamma_srgb_channels(0.1, 0.6, 0.853, 0.4), 100.),
 		] {
 			let overlay = Adjustment::ColorOverlay {
@@ -5689,6 +6943,8 @@ fn resampling_effects_match_on_the_cpu_and_gpu() {
 		gamma,
 	};
 	let shadow = drop_shadow(core_types::Color::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 0.75), DVec2::new(4., 5.), 3., 0.);
+	let mut hidden_highlights = graphic_types::blend_if::BlendIfRanges::default();
+	hidden_highlights.content.gray = blend_range([0., 0., 128., 192.]);
 
 	// The warps act within the image 50 pixels across, measured from its corner
 	let on_image = DAffine2::from_translation(DVec2::splat(25.)) * DAffine2::from_scale(DVec2::splat(50.));
@@ -5783,6 +7039,18 @@ fn resampling_effects_match_on_the_cpu_and_gpu() {
 			offset: glam::DVec2::ZERO,
 			phase: 0.,
 		}],
+		// A halftone prints the content as a Blend If before it leaves it shown
+		vec![
+			EffectOperation::BlendIf(Box::new(hidden_highlights)),
+			EffectOperation::ColorHalftone {
+				radius: 4.,
+				red_angle: 15.,
+				green_angle: 75.,
+				blue_angle: 0.,
+				offset: glam::DVec2::ZERO,
+				phase: 0.,
+			},
+		],
 	];
 
 	// Maps of grays rising across and falling down in whole 8-bit levels, a pixel for each of the content's, read across and down or along angles
@@ -9139,4 +10407,1616 @@ fn warp_effects_stretched_after_they_bend_keep_their_bend_stretched() {
 	});
 	let within = |edge: u32, expected: f64| (edge as f64 - expected).abs() < 3.;
 	assert!(within(left, 18.6) && within(right, 501.4) && within(top, 29.6), "the bend spans {left} to {right} from {top} down");
+}
+
+/// Blend If's ranges: from the falloff start, through the range start and end, to the falloff end, as levels from 0 to 255.
+fn blend_range([falloff_start, range_start, range_end, falloff_end]: [f64; 4]) -> graphic_types::blend_if::BlendRange {
+	let percent = |level: f64| level / 255. * 100.;
+	graphic_types::blend_if::BlendRange {
+		falloff_start: percent(falloff_start),
+		range_start: percent(range_start),
+		range_end: percent(range_end),
+		falloff_end: percent(falloff_end),
+	}
+}
+
+#[test]
+fn blend_ifs_fade_the_content_by_its_tones_on_the_gpu_like_on_the_cpu() {
+	use core_types::Color as GraphicColor;
+	use core_types::list::Item;
+	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{EffectOperation, Effects};
+	use raster_kernels::evaluate_raster_effects;
+
+	let size = UVec2::new(160, 160);
+	let (min, max) = (30_u32, 130_u32);
+
+	// One-pixel columns stepping through every other level, in gray above a band of red and green rising against each other
+	let column_color = |x: u32, y: u32| {
+		let level = ((x - min) * 255 / (max - min - 1)) as u8;
+		match y < 80 {
+			true => [level, level, level],
+			false => [level, 255 - level, 64],
+		}
+	};
+
+	let with_content = |ranges: BlendIfRanges| EffectOperation::BlendIf(Box::new(ranges));
+	let gray = |range: [f64; 4]| {
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.gray = blend_range(range);
+		ranges
+	};
+	let soft = gray([40., 90., 160., 220.]);
+	let hard = gray([64., 64., 192., 192.]);
+	let colored = {
+		let mut ranges = BlendIfRanges::default();
+		ranges.content.red = blend_range([30., 120., 255., 255.]);
+		ranges.content.green = blend_range([0., 0., 200., 240.]);
+		ranges.content.blue = blend_range([0., 0., 128., 160.]);
+		ranges
+	};
+	let shadow = drop_shadow(GraphicColor::from_rgbaf32_unchecked(0.1, 0.2, 0.8, 0.75), DVec2::new(6., 4.), 8., 25.);
+	let inner_shadow = EffectOperation::InnerShadow {
+		color: GraphicColor::from_rgbaf32_unchecked(0.8, 0.2, 0.1, 0.75),
+		blend_mode: core_types::blending::BlendMode::Screen,
+		angle: 135.,
+		distance: 5.,
+		choke: 0.,
+		size: 6.,
+		contour: Default::default(),
+	};
+	let blur = EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius: 3.,
+		box_blur: false,
+		gamma: false,
+	};
+
+	let cases = [
+		vec![with_content(soft)],
+		vec![with_content(hard)],
+		vec![with_content(colored)],
+		// The shadow is knocked out by the content as Blend If leaves it, wherever it lies in the order
+		vec![shadow.clone(), with_content(soft)],
+		vec![with_content(hard), shadow.clone()],
+		// Blend If reads the content as a blur before it leaves it, and a blur after it softens what it hides
+		vec![blur.clone(), with_content(soft)],
+		vec![with_content(hard), blur.clone()],
+		// An adjustment changing nothing ahead of it leaves it acting first, as at the start
+		vec![EffectOperation::Adjustment(graphic_types::Adjustment::MakeOpaque { strength: 0. }), with_content(hard), blur],
+		// Two Blend Ifs multiply
+		vec![with_content(soft), with_content(colored)],
+		// An interior piece blends over what shows through where Blend If fades the content, as through a partial fill
+		vec![inner_shadow, with_content(soft)],
+	];
+
+	for effects in cases {
+		for fill in [1., 0.5] {
+			let effects_list = Effects::from_operations(effects.clone());
+			let draw_columns = |scene: &mut VelloSceneBuilder| {
+				for y in [min, 80] {
+					for x in min..max {
+						let [red, green, blue] = column_color(x, y);
+						let column = Rect::new(x as f64, y as f64, (x + 1) as f64, (y + 50) as f64);
+						scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(red, green, blue), None, &column);
+					}
+				}
+			};
+			let bounds = Rect::new(min as f64, min as f64, max as f64, max as f64);
+			let Some(gpu) = render(size, |scene| {
+				scene.draw_effects(&effects_list, fill, 1., BlendMode::Normal, true, Some(bounds), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+					draw_columns(scene)
+				})
+			}) else {
+				return;
+			};
+
+			// The same columns as a raster covering the render one pixel to one pixel
+			let mut image = Image::new(size.x, size.y, GraphicColor::TRANSPARENT);
+			for y in min..max {
+				for x in min..max {
+					let [red, green, blue] = column_color(x, if y < 80 { min } else { 80 });
+					image.data[(y * size.x + x) as usize] = GraphicColor::from(core_types::color::SRGBA8::new(red, green, blue, 255));
+				}
+			}
+			let mut item = Item::new_from_element(Raster::new_cpu(image))
+				.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(size.as_dvec2()))
+				.with_attribute(ATTR_OPACITY_FILL, fill as f64);
+			effects.iter().for_each(|operation| graphic_types::stamp_effect(&mut item, graphic_types::Effect::new(operation)));
+			let evaluated = evaluate_raster_effects(item);
+			let placement: DAffine2 = evaluated.attribute_cloned_or_default(ATTR_TRANSFORM);
+			let raster = evaluated.element();
+			let document_to_pixels = DAffine2::from_scale(DVec2::new(raster.width as f64, raster.height as f64)) * placement.inverse();
+
+			let mut worst = 0;
+			for y in 0..size.y {
+				for x in 0..size.x {
+					let point = document_to_pixels.transform_point2(DVec2::new(x as f64 + 0.5, y as f64 + 0.5)).floor();
+					let [red, green, blue, alpha] = raster.data[(point.y as u32 * raster.width + point.x as u32) as usize].to_gamma_srgb_channels();
+					let cpu = [red * alpha, green * alpha, blue * alpha, alpha].map(|channel| channel * 255.);
+
+					// Compared premultiplied, so a nearly transparent pixel's color can't dominate
+					let gpu = pixel(&gpu, size, x, y);
+					let gpu_alpha = gpu[3] as f32 / 255.;
+					for channel in 0..4 {
+						let gpu_channel = if channel == 3 { gpu[3] as f32 } else { gpu[channel] as f32 * gpu_alpha };
+						worst = worst.max((cpu[channel] - gpu_channel).abs().round() as u32);
+					}
+				}
+			}
+			// A blur leaves colors between levels, where the GPU's and the CPU's precisions can round to neighboring levels, which a falloff amplifies
+			let tolerance = if matches!(effects[0], EffectOperation::Blur { .. }) { 8 } else { 2 };
+			assert!(worst <= tolerance, "{effects:?} at fill {fill} differs from the GPU by up to {worst} levels");
+		}
+	}
+}
+
+#[test]
+fn blend_ifs_fade_everything_the_content_draws_by_what_lies_beneath() {
+	use core_types::Color as GraphicColor;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(128, 128);
+	let square = Rect::new(24., 24., 104., 104.);
+
+	// Shown fully over backdrops at least half gray, fading in from a quarter
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray = blend_range([64., 128., 255., 255.]);
+	let effects = Effects::from_operations([drop_shadow(GraphicColor::BLACK, glam::DVec2::new(0., 16.), 0., 100.), EffectOperation::BlendIf(Box::new(ranges))]);
+
+	// A black backdrop on the left, a gray of 96 in the middle, and white on the right, leaving the bottom rows empty
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0, 0, 0), None, &Rect::new(0., 0., 48., 112.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(96, 96, 96), None, &Rect::new(48., 0., 80., 112.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 255, 255), None, &Rect::new(80., 0., 128., 112.));
+		scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(square), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 0, 0), None, &square)
+		});
+	};
+	let Some(pixels) = render(size, draw) else { return };
+
+	assert_eq!(pixel(&pixels, size, 30, 60), [0, 0, 0, 255], "over black, the content is hidden");
+	assert_eq!(pixel(&pixels, size, 90, 60), [255, 0, 0, 255], "over white, it shows fully");
+	let [middle_red, middle_green, ..] = pixel(&pixels, size, 64, 60);
+	assert!(
+		(middle_red as i32 - 96 - (255 - 96) / 2).abs() <= 2 && (middle_green as i32 - 48).abs() <= 2,
+		"half-way up the falloff, half of it shows: {middle_red}, {middle_green}"
+	);
+	assert_eq!(pixel(&pixels, size, 30, 108), [0, 0, 0, 255], "its shadow is hidden over black too");
+	assert_eq!(pixel(&pixels, size, 90, 116), [0, 0, 0, 255], "and shows where nothing lies beneath");
+}
+
+#[test]
+fn blend_ifs_beneath_multiply_their_channels_and_ease_over_translucent_backdrops() {
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(96, 96);
+	let square = Rect::new(16., 16., 80., 80.);
+
+	// Two rows: one shows only over a gray of at least 128, and the other only over a red of at most 200
+	let mut gray = BlendIfRanges::default();
+	gray.underlying.gray = blend_range([128., 128., 255., 255.]);
+	let mut red = BlendIfRanges::default();
+	red.underlying.red = blend_range([0., 0., 200., 200.]);
+	let effects = Effects::from_operations([EffectOperation::BlendIf(Box::new(gray)), EffectOperation::BlendIf(Box::new(red))]);
+
+	// Light gray on the left, white in the middle, and black at half alpha on the right
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(180, 180, 180), None, &Rect::new(0., 0., 32., 96.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(255, 255, 255), None, &Rect::new(32., 0., 64., 96.));
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(0, 0, 0, 128), None, &Rect::new(64., 0., 96., 96.));
+		scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(square), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0, 0, 255), None, &square)
+		});
+	};
+	let Some(pixels) = render(size, draw) else { return };
+
+	assert_eq!(pixel(&pixels, size, 24, 48), [0, 0, 255, 255], "over light gray, both rows show it");
+	assert_eq!(pixel(&pixels, size, 48, 48), [255, 255, 255, 255], "over white, its red hides it");
+	// Over black at half alpha, the weight eases halfway from hidden to shown, leaving half the blue over the black
+	let [_, _, blue, alpha] = pixel(&pixels, size, 72, 48);
+	assert!(blue.abs_diff(170) <= 2 && alpha.abs_diff(191) <= 2, "{:?}", pixel(&pixels, size, 72, 48));
+}
+
+#[test]
+fn a_paint_overlay_beside_a_blend_if_looks_the_same_at_a_full_fill() {
+	use core_types::list::{ATTR_EFFECTS, Item};
+	use core_types::{ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::adjustment::Adjustment;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{EffectOperation, Effects, Graphic};
+	use rendering::{Render, RenderParams};
+
+	// A gray ramp, painted red over, then shown only where its own gray is at least 40%
+	let data: Vec<core_types::Color> = (0..64)
+		.map(|x| core_types::Color::from_gamma_srgb_channels(x as f32 / 63., x as f32 / 63., x as f32 / 63., 1.))
+		.collect();
+	let mut ranges = BlendIfRanges::default();
+	ranges.content.gray.range_start = 40.;
+	let red = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+		color: core_types::Color::RED,
+		blend_mode: BlendMode::Normal,
+		opacity: 100.,
+	});
+	let effects = Effects::from_operations([red, EffectOperation::BlendIf(Box::new(ranges))]);
+	let item = |fill: f64| {
+		let image = Image {
+			width: 64,
+			height: 1,
+			data: data.clone(),
+		};
+		let raster = Item::new_from_element(Raster::new_cpu(image))
+			.with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::new(64., 16.)))
+			.with_attribute(ATTR_EFFECTS, effects.clone())
+			.with_attribute(ATTR_OPACITY_FILL, fill);
+		Graphic::RasterCPU(Box::new(raster))
+	};
+
+	let size = UVec2::new(64, 16);
+	let render_item = |fill: f64| render(size, |scene| item(fill).render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()));
+	let (Some(full), Some(nearly_full)) = (render_item(1.), render_item(0.999)) else { return };
+
+	// The overlay paints at full strength over the content's share, which Blend If reads before it, so only the light end shows
+	assert_eq!(pixel(&full, size, 60, 8), [255, 0, 0, 255], "the light end shows the overlay");
+	assert_eq!(pixel(&full, size, 4, 8)[3], 255, "and so does the dark end, where the content is blended out beneath it");
+	for x in 0..size.x {
+		let (first, second) = (pixel(&full, size, x, 8), pixel(&nearly_full, size, x, 8));
+		assert!(first.iter().zip(second).all(|(a, b)| a.abs_diff(b) <= 1), "at {x}: {first:?} at a full fill, {second:?} at 99.9%");
+	}
+}
+
+#[test]
+fn blend_ifs_beneath_read_the_straight_color_of_translucent_backdrops() {
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(64, 64);
+	let square = Rect::new(16., 16., 48., 48.);
+
+	// Shown only over light backdrops, which white at half alpha is, though its premultiplied color is a middle gray
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray = blend_range([200., 200., 255., 255.]);
+	let effects = Effects::from_operations([EffectOperation::BlendIf(Box::new(ranges))]);
+
+	let draw = |scene: &mut VelloSceneBuilder| {
+		scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(255, 255, 255, 128), None, &Rect::new(0., 0., 64., 64.));
+		scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(square), DAffine2::IDENTITY, None, &mut |_, _| {}, &mut |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, BLUE, None, &square)
+		});
+	};
+	let Some(pixels) = render(size, draw) else { return };
+
+	assert_eq!(pixel(&pixels, size, 32, 32), [0, 0, 255, 255], "the content shows fully over the translucent white");
+}
+
+#[test]
+fn blend_ifs_read_what_lies_beneath_them_in_any_effect_space() {
+	use glam::{DMat2, DVec2};
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{EffectOperation, Effects};
+
+	let size = UVec2::new(128, 128);
+	let square = Rect::new(32., 32., 96., 96.);
+
+	// Shown only over backdrops at least half red
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.red = blend_range([128., 128., 255., 255.]);
+	let blend_if = EffectOperation::BlendIf(Box::new(ranges));
+	let box_blur = EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius: 1.,
+		box_blur: true,
+		gamma: false,
+	};
+
+	// Content stretched or sheared since its Blend If was stamped, and turned content with a box blur, each rendered along its effect space's axes
+	let stretched = DAffine2::from_scale(DVec2::new(2., 1.));
+	let sheared = DAffine2::from_mat2(DMat2::from_cols(DVec2::X, DVec2::new(0.5, 1.)));
+	let turned = DAffine2::from_angle(30_f64.to_radians());
+	let cases = [
+		("stretched", stretched, vec![blend_if.clone()]),
+		("sheared", sheared, vec![blend_if.clone()]),
+		("turned", turned, vec![blend_if, box_blur]),
+	];
+
+	// A color in each quarter of the render, beneath a black square covering part of each
+	let (green, white, black) = (Color::from_rgb8(0, 255, 0), Color::from_rgb8(255, 255, 255), Color::from_rgb8(0, 0, 0));
+	let quarters = [(0., 0., RED), (64., 0., green), (0., 64., BLUE), (64., 64., white)];
+
+	for (name, effect_space, operations) in cases {
+		let effects = Effects::from_operations(operations);
+		let draw = |scene: &mut VelloSceneBuilder| {
+			for (x, y, color) in quarters {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(x, y, x + 64., y + 64.));
+			}
+			scene.draw_effects(&effects, 1., 1., BlendMode::Normal, true, Some(square), effect_space, None, &mut |_, _| {}, &mut |scene| {
+				scene.fill(Fill::NonZero, Affine::IDENTITY, black, None, &square)
+			});
+		};
+		let Some(pixels) = render(size, draw) else { return };
+
+		// The square shows over the red and white quarters and hides over the others, near the borders between them and near the square's corners
+		let expected = [
+			(54, 54, [0, 0, 0]),
+			(74, 54, [0, 255, 0]),
+			(54, 74, [0, 0, 255]),
+			(74, 74, [0, 0, 0]),
+			(38, 38, [0, 0, 0]),
+			(90, 38, [0, 255, 0]),
+			(38, 90, [0, 0, 255]),
+			(90, 90, [0, 0, 0]),
+		];
+		for (x, y, expected) in expected {
+			let [red, green, blue, alpha] = pixel(&pixels, size, x, y);
+			let close = [red, green, blue].iter().zip(expected).all(|(&channel, expected)| channel.abs_diff(expected) <= 2);
+			assert!(close && alpha == 255, "{name} content at ({x}, {y}): {:?} against {expected:?}", pixel(&pixels, size, x, y));
+		}
+	}
+}
+
+#[test]
+fn blend_ifs_stamped_before_a_transform_fade_everything_the_content_draws_by_what_lies_beneath() {
+	use core_types::ATTR_TRANSFORM;
+	use core_types::list::{Item, List};
+	use glam::DVec2;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Black to the left of x = 64 and white to the right
+	let image = |color: core_types::Color, min: DVec2, size: DVec2| {
+		Item::new_from_element(Raster::new_cpu(Image::new(1, 1, color))).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(min) * DAffine2::from_scale(size))
+	};
+	let mut images = List::new_from_item(image(core_types::Color::BLACK, DVec2::ZERO, DVec2::new(64., 128.)));
+	images.push(image(core_types::Color::WHITE, DVec2::new(64., 0.), DVec2::new(64., 128.)));
+
+	// Then a red square straddling the border, shown only over light backdrops by a Blend If stamped before the square was scaled up and given a blue shadow
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray = blend_range([128., 128., 255., 255.]);
+	let mut square = image(core_types::Color::RED, DVec2::splat(48.), DVec2::splat(16.));
+	stamp_effect(&mut square, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+	square.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(32.)) * DAffine2::from_scale(DVec2::splat(64.)));
+	stamp_effect(&mut square, Effect::new(&drop_shadow(core_types::Color::BLUE, DVec2::new(0., 16.), 0., 100.)));
+	images.push(square);
+	let graphic = Graphic::RasterCPUList(images);
+
+	let size = UVec2::new(128, 128);
+	let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	assert_eq!(pixel(&pixels, size, 40, 64), [0, 0, 0, 255], "over black, the content is hidden");
+	assert_eq!(pixel(&pixels, size, 88, 64), [255, 0, 0, 255], "over white, it shows");
+	assert_eq!(pixel(&pixels, size, 40, 104), [0, 0, 0, 255], "its shadow is hidden over black too");
+	assert_eq!(pixel(&pixels, size, 88, 104), [0, 0, 255, 255], "and shows over white");
+}
+
+/// A Blend If row hiding the content where its own gray is darker than half, cut off sharply.
+fn blend_if_hiding_darks() -> graphic_types::EffectOperation {
+	let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+	(ranges.content.gray.falloff_start, ranges.content.gray.range_start) = (50., 50.);
+	graphic_types::EffectOperation::BlendIf(Box::new(ranges))
+}
+
+/// A mask of a 50 by 50 image without a placement, so it's fitted to the content, showing all but its bottom 10 rows.
+fn mask_hiding_the_bottom_fifth() -> graphic_types::EffectOperation {
+	use core_types::list::Item;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{EffectOperation, Graphic, MaskMode};
+
+	let data = (0..50 * 50).map(|index| if index / 50 < 40 { core_types::Color::WHITE } else { core_types::Color::BLACK }).collect();
+	EffectOperation::Mask {
+		mask: Graphic::from(Item::new_from_element(Raster::new_cpu(Image { width: 50, height: 50, data }))),
+		mode: MaskMode::Luminance,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	}
+}
+
+#[test]
+fn flattened_glows_before_a_mask_hide_where_a_blend_if_after_it_hides_the_content() {
+	use core_types::list::Item;
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// A glow in a mode CSS lacks, which flattens it into the content's image
+	let glow = EffectOperation::OuterGlow {
+		color: GraphicColor::from_gamma_srgb_channels(1., 0.8, 0.3, 1.).into(),
+		blend_mode: BlendMode::LinearDodge,
+		technique: Default::default(),
+		spread: 50.,
+		size: 6.,
+		range: 50.,
+		contour: Default::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
+	};
+	let (mask, blend_if) = (mask_hiding_the_bottom_fifth(), blend_if_hiding_darks());
+
+	// A 50 by 50 raster at (55, 55), dark on its left half and light on its right
+	let (dark, light) = (40, 220);
+	let raster = |effects: &[EffectOperation]| {
+		let level = |index: u32| if index % 50 < 25 { dark } else { light };
+		let data = (0..50 * 50)
+			.map(|index| GraphicColor::from(core_types::color::SRGBA8::new(level(index), level(index), level(index), 255)))
+			.collect();
+		let placement = DAffine2::from_translation(glam::DVec2::splat(55.)) * DAffine2::from_scale(glam::DVec2::splat(50.));
+		let mut item = Item::new_from_element(Raster::new_cpu(Image { width: 50, height: 50, data })).with_attribute(ATTR_TRANSFORM, placement);
+		effects.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+		item
+	};
+
+	// After the mask or before it, the Blend If hides the glow beneath the dark half along with the content
+	let size = UVec2::splat(160);
+	for operations in [[glow.clone(), mask.clone(), blend_if.clone()], [glow.clone(), blend_if.clone(), mask.clone()]] {
+		let kinds: Vec<_> = operations.iter().map(|operation| operation.kind()).collect();
+		let item = raster(&operations);
+
+		let Some(worst) = gpu_and_cpu_difference(item.clone(), size) else { return };
+		assert!(worst <= 2, "{kinds:?} differs between the CPU and GPU by up to {worst} levels");
+
+		let graphic = Graphic::RasterCPU(Box::new(item));
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		assert_eq!(pixel(&pixels, size, 65, 70)[3], 0, "{kinds:?}: the glow hides with the dark half: {:?}", pixel(&pixels, size, 65, 70));
+		assert_eq!(pixel(&pixels, size, 95, 70), [light, light, light, 255], "{kinds:?}: the light half shows");
+		assert_eq!(pixel(&pixels, size, 95, 100)[3], 0, "{kinds:?}: the mask hides the bottom");
+	}
+}
+
+#[test]
+fn color_overlays_before_a_mask_paint_the_colors_a_blend_if_after_it_reads_on_every_kind_of_content() {
+	use core_types::list::{ATTR_APPEARANCE, ATTR_EFFECTS, Item, List};
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Appearance, Coverage, Effect, Effects, Graphic, Vector, stamp_effect};
+	use rendering::{Render, RenderParams};
+	use vello_gpu::kurbo::Shape;
+
+	// White content painted blue, which Blend If hides as darker than half, and masked between the two
+	let operations = [color_overlay([0., 0., 1.], BlendMode::Normal, 1.), mask_hiding_the_bottom_fifth(), blend_if_hiding_darks()];
+	let size = UVec2::splat(160);
+
+	// A 50 by 50 white raster at (55, 55), compared with its CPU evaluation
+	let placement = DAffine2::from_translation(glam::DVec2::splat(55.)) * DAffine2::from_scale(glam::DVec2::splat(50.));
+	let mut raster = Item::new_from_element(Raster::new_cpu(Image::new(50, 50, GraphicColor::WHITE))).with_attribute(ATTR_TRANSFORM, placement);
+	operations.iter().for_each(|operation| stamp_effect(&mut raster, Effect::new(operation)));
+	let Some(worst) = gpu_and_cpu_difference(raster.clone(), size) else { return };
+	assert!(worst <= 2, "the raster differs between the CPU and GPU by up to {worst} levels");
+
+	// The same square as a vector with a solid fill, which takes the overlay into its paint, and in a group carrying the effects, which takes it as a piece
+	let mut vector = Vector::item_from_bezpath(&Rect::new(55., 55., 105., 105.).to_path(0.1));
+	vector.set_attribute(
+		ATTR_APPEARANCE,
+		Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(GraphicColor::WHITE))),
+	);
+	let effects = Effects::from_operations(operations);
+	let group = Item::new_from_element(Graphic::VectorList(List::new_from_item(vector.clone()))).with_attribute(ATTR_EFFECTS, effects.clone());
+	let contents = [
+		("raster", Graphic::RasterCPU(Box::new(raster))),
+		("vector", Graphic::Vector(Box::new(vector.with_attribute(ATTR_EFFECTS, effects)))),
+		("group", Graphic::Graphic(Box::new(group))),
+	];
+
+	for (name, graphic) in contents {
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		for (x, y) in [(60, 60), (80, 80), (100, 90)] {
+			assert_eq!(pixel(&pixels, size, x, y)[3], 0, "the {name} painted blue is hidden at ({x}, {y}): {:?}", pixel(&pixels, size, x, y));
+		}
+	}
+}
+
+#[test]
+fn clipping_bases_clip_alike_with_a_blend_if_before_or_after_their_mask() {
+	use core_types::list::{ATTR_APPEARANCE, ATTR_EFFECTS, Item, List};
+	use core_types::{ATTR_CLIPPING_MASK, Color as GraphicColor};
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{Appearance, Coverage, EffectOperation, Effects, Graphic, MaskMode, Vector};
+	use rendering::{Render, RenderParams, SvgRender};
+	use vello_gpu::kurbo::Shape;
+
+	let square = |color: GraphicColor, rect: Rect| {
+		let mut item = Vector::item_from_bezpath(&rect.to_path(0.1));
+		item.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))));
+		item
+	};
+	let mask = EffectOperation::Mask {
+		mask: Graphic::Vector(Box::new(square(GraphicColor::WHITE, Rect::new(30., 30., 90., 60.)))),
+		mode: MaskMode::Alpha,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	};
+
+	// Over black, a base dark on its left half and light on its right, masked to its top half, with a red square of the same size clipped to it
+	let clipped_scene = |operations: &[EffectOperation]| {
+		let dark = GraphicColor::from_gamma_srgb_channels(0.15, 0.15, 0.15, 1.);
+		let halves: List<Vector> = [square(dark, Rect::new(30., 30., 60., 90.)), square(GraphicColor::WHITE, Rect::new(60., 30., 90., 90.))]
+			.into_iter()
+			.collect();
+		let base = Item::new_from_element(Graphic::VectorList(halves)).with_attribute(ATTR_EFFECTS, Effects::from_operations(operations.to_vec()));
+
+		let backdrop = Item::new_from_element(Graphic::Vector(Box::new(square(GraphicColor::BLACK, Rect::new(0., 0., 120., 120.)))));
+		let clipped = square(GraphicColor::RED, Rect::new(30., 30., 90., 90.)).with_attribute(ATTR_CLIPPING_MASK, true);
+		Graphic::GraphicList([backdrop, base, Item::new_from_element(Graphic::Vector(Box::new(clipped)))].into_iter().collect())
+	};
+
+	// Hiding the base by its own darks, or by the black beneath it, a Blend If shapes no clip in either order
+	let mut beneath = BlendIfRanges::default();
+	beneath.underlying.gray.range_start = 50.;
+	let blend_ifs = [("content", blend_if_hiding_darks()), ("underlying", EffectOperation::BlendIf(Box::new(beneath)))];
+	for (side, blend_if) in blend_ifs {
+		let orders = [("before", [blend_if.clone(), mask.clone()]), ("after", [mask.clone(), blend_if.clone()])];
+
+		// In SVG, the clip's mask leaves out the Blend If, so only the base's own render weighs the gray
+		let gray_weights = orders.clone().map(|(_, operations)| {
+			let mut render = SvgRender::new();
+			clipped_scene(&operations).render_svg(
+				&mut render,
+				&RenderParams {
+					for_export: true,
+					..Default::default()
+				},
+			);
+			render.svg_defs.matches(r#"values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.3 0.59 0.11 0 0.0000196"#).count()
+		});
+		assert_eq!(gray_weights, [1, 1], "the {side} Blend If's gray weights in SVG, before the mask and after it");
+
+		for (order, operations) in orders {
+			let graphic = clipped_scene(&operations);
+			let size = UVec2::splat(120);
+			let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+				return;
+			};
+			for (x, y) in [(40, 45), (80, 45)] {
+				assert_eq!(pixel(&pixels, size, x, y), [255, 0, 0, 255], "{side} Blend If {order} the mask: the clipped square shows at ({x}, {y})");
+			}
+			for (x, y) in [(40, 75), (80, 75)] {
+				assert_eq!(
+					pixel(&pixels, size, x, y),
+					[0, 0, 0, 255],
+					"{side} Blend If {order} the mask: the mask hides the clipped square at ({x}, {y})"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn blend_ifs_beneath_within_a_group_clipping_base_shape_no_clip() {
+	use core_types::list::{ATTR_APPEARANCE, ATTR_EFFECTS, Item, List};
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY, Color as GraphicColor};
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{Appearance, Coverage, EffectOperation, Effects, Graphic, MaskMode, Vector};
+	use rendering::{Render, RenderParams, SvgRender};
+	use vello_gpu::kurbo::Shape;
+
+	let square = |color: GraphicColor, rect: Rect| {
+		let mut item = Vector::item_from_bezpath(&rect.to_path(0.1));
+		item.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))));
+		item
+	};
+	let mask = EffectOperation::Mask {
+		mask: Graphic::Vector(Box::new(square(GraphicColor::WHITE, Rect::new(30., 30., 90., 60.)))),
+		mode: MaskMode::Alpha,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	};
+
+	// Hiding the content where what lies beneath it is lighter than a level of 64
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray = blend_range([0., 0., 64., 64.]);
+	let blend_if = EffectOperation::BlendIf(Box::new(ranges));
+
+	// Also hiding the content's own grays lighter than a level of 200, before a blur merging it into the content's image, so it stays in the clip
+	let mut both_sides = ranges;
+	both_sides.content.gray = blend_range([0., 0., 200., 200.]);
+	let blur = EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius: 2.,
+		box_blur: false,
+		gamma: false,
+	};
+
+	// Over black, a group of a white square at half opacity and a gray one over it taking the effects, with a red square of the same size clipped to the group
+	let clipped_scene = |operations: [EffectOperation; 2]| {
+		let half_white = Item::new_from_element(Graphic::Vector(Box::new(square(GraphicColor::WHITE, Rect::new(30., 30., 90., 90.))))).with_attribute(ATTR_OPACITY, 0.5_f64);
+		let gray = square(GraphicColor::from_gamma_srgb_channels(0.5, 0.5, 0.5, 1.), Rect::new(30., 30., 90., 90.)).with_attribute(ATTR_EFFECTS, Effects::from_operations(operations));
+		let base = Item::new_from_element(Graphic::GraphicList([half_white, Item::new_from_element(Graphic::Vector(Box::new(gray)))].into_iter().collect()));
+
+		let backdrop = Item::new_from_element(Graphic::Vector(Box::new(square(GraphicColor::BLACK, Rect::new(0., 0., 120., 120.)))));
+		let clipped = square(GraphicColor::RED, Rect::new(30., 30., 90., 90.)).with_attribute(ATTR_CLIPPING_MASK, true);
+		Graphic::GraphicList([backdrop, base, Item::new_from_element(Graphic::Vector(Box::new(clipped)))].into_iter().collect())
+	};
+
+	let cases = [
+		("before the mask", [blend_if.clone(), mask.clone()]),
+		("after the mask", [mask.clone(), blend_if]),
+		("reading both sides before a blur", [EffectOperation::BlendIf(Box::new(both_sides)), blur]),
+	];
+	for (case, operations) in cases {
+		// In SVG, only the base's own render copies what lies beneath the gray, so the clip draws the gray whole as Vello's does
+		let mut svg = SvgRender::new();
+		let export = RenderParams {
+			for_export: true,
+			..Default::default()
+		};
+		clipped_scene(operations.clone()).render_svg(&mut svg, &export);
+		let copies = svg.svg_defs.matches(r#"<mask id="blend-if-mask-"#).count();
+		assert_eq!(copies, 1, "with the Blend If {case}, SVG copies what lies beneath the gray {copies} times");
+
+		// In the top half, where the white lies beneath the gray, the clip is opaque
+		let graphic = clipped_scene(operations);
+		let size = UVec2::splat(120);
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			continue;
+		};
+		for (x, y) in [(40, 45), (80, 45)] {
+			assert_eq!(pixel(&pixels, size, x, y), [255, 0, 0, 255], "with the Blend If {case}, the clipped square shows at ({x}, {y})");
+		}
+	}
+}
+
+#[test]
+fn blend_ifs_in_a_clip_read_what_lies_beneath_them_only_inside_an_offscreen_render() {
+	use core_types::list::{ATTR_APPEARANCE, ATTR_EFFECTS, Item, List};
+	use core_types::{ATTR_CLIPPING_MASK, ATTR_OPACITY, Color as GraphicColor};
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{Appearance, Coverage, Effect, EffectOperation, Effects, Graphic, MaskMode, Vector, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+	use vello_gpu::kurbo::Shape;
+
+	let square = |color: GraphicColor, rect: Rect| {
+		let mut item = Vector::item_from_bezpath(&rect.to_path(0.1));
+		item.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), Graphic::ColorList(List::new_from_element(color))));
+		item
+	};
+	let blur = |radius: f64| EffectOperation::Blur {
+		radius_mask: Default::default(),
+		radius,
+		box_blur: false,
+		gamma: false,
+	};
+
+	// A white square at half opacity, then a gray one over it with a Blend If reading both sides before a blur that keeps it in a clip, or the same without the Blend If
+	let squares = |with_blend_if: bool| {
+		let mut ranges = BlendIfRanges::default();
+		ranges.underlying.gray = blend_range([0., 0., 64., 64.]);
+		ranges.content.gray = blend_range([0., 0., 200., 200.]);
+		let operations = match with_blend_if {
+			true => vec![EffectOperation::BlendIf(Box::new(ranges)), blur(2.)],
+			false => vec![blur(2.)],
+		};
+
+		let content = Rect::new(16., 16., 48., 48.);
+		let half_white = Item::new_from_element(Graphic::Vector(Box::new(square(GraphicColor::WHITE, content)))).with_attribute(ATTR_OPACITY, 0.5_f64);
+		let gray = square(GraphicColor::from_gamma_srgb_channels(0.5, 0.5, 0.5, 1.), content).with_attribute(ATTR_EFFECTS, Effects::from_operations(operations));
+		Graphic::GraphicList([half_white, Item::new_from_element(Graphic::Vector(Box::new(gray)))].into_iter().collect())
+	};
+
+	// The squares as the clipping base itself, then nested in a render of their own inside it: of a group with an effect kept in the clip, of a faded group, and of a mask's graphic
+	let bases = |with_blend_if: bool| {
+		let mut masked = square(GraphicColor::WHITE, Rect::new(0., 0., 64., 64.));
+		let mask = EffectOperation::Mask {
+			mask: squares(with_blend_if),
+			mode: MaskMode::Alpha,
+			density: 100.,
+			feather: 0.,
+			invert: false,
+		};
+		stamp_effect(&mut masked, Effect::new(&mask));
+		let faded = Item::new_from_element(squares(with_blend_if)).with_attribute(ATTR_OPACITY, 0.5_f64);
+
+		[
+			("directly", Item::new_from_element(squares(with_blend_if))),
+			(
+				"in a group with a blur",
+				Item::new_from_element(squares(with_blend_if)).with_attribute(ATTR_EFFECTS, Effects::from_operations([blur(1.)])),
+			),
+			("in a faded group", Item::new_from_element(Graphic::GraphicList(List::new_from_item(faded)))),
+			("in a mask's graphic", Item::new_from_element(Graphic::Vector(Box::new(masked)))),
+		]
+	};
+
+	// The base is hidden by its opacity, which its clip doesn't take, so a red square clipped to it shows only as much as the clip covers
+	let clipped_scene = |base: Item<Graphic>| {
+		let red = square(GraphicColor::RED, Rect::new(0., 0., 64., 64.)).with_attribute(ATTR_CLIPPING_MASK, true);
+		let clipped = Item::new_from_element(Graphic::Vector(Box::new(red)));
+		Graphic::GraphicList([base.with_attribute(ATTR_OPACITY, 0_f64), clipped].into_iter().collect())
+	};
+
+	let size = UVec2::splat(64);
+	for ((case, base), (_, base_without_blend_if)) in bases(true).into_iter().zip(bases(false)) {
+		let nested = case != "directly";
+
+		// In SVG, the gray copies what lies beneath it where the base is drawn, and in the clip only where it's nested
+		let mut svg = SvgRender::new();
+		let export = RenderParams {
+			for_export: true,
+			..Default::default()
+		};
+		clipped_scene(base.clone()).render_svg(&mut svg, &export);
+		let copies = svg.svg_defs.matches(r#"<mask id="blend-if-mask-"#).count();
+		assert_eq!(copies, 1 + nested as usize, "with the gray {case}, SVG copies what lies beneath it {copies} times");
+
+		// On the GPU, the half-white beneath the gray hides half of it where it's read
+		let clip_coverage = |base: Item<Graphic>| {
+			let graphic = clipped_scene(base);
+			render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())).map(|pixels| pixel(&pixels, size, 32, 32)[3])
+		};
+		let (Some(with_blend_if), Some(without_blend_if)) = (clip_coverage(base), clip_coverage(base_without_blend_if)) else {
+			continue;
+		};
+		let message = format!("with the gray {case}, the GPU's clip covers {with_blend_if} with its Blend If and {without_blend_if} without it");
+		match nested {
+			true => assert!(with_blend_if <= without_blend_if - 16, "{message}"),
+			false => assert!(with_blend_if.abs_diff(without_blend_if) <= 1, "{message}"),
+		}
+	}
+}
+
+/// Blend If's content ranges showing only grays of at least half.
+fn blend_if_hiding_below_half() -> graphic_types::EffectOperation {
+	let mut ranges = graphic_types::blend_if::BlendIfRanges::default();
+	ranges.content.gray = blend_range([127.5, 127.5, 255., 255.]);
+	graphic_types::EffectOperation::BlendIf(Box::new(ranges))
+}
+
+/// A gradient from black to white, carrying `effects`.
+fn black_to_white_gradient(effects: &[graphic_types::EffectOperation]) -> core_types::list::Item<graphic_types::vector_types::gradient::Gradient> {
+	use core_types::Color as GraphicColor;
+	use core_types::list::Item;
+	use graphic_types::vector_types::gradient::Gradient;
+
+	let mut gradient = Item::new_from_element(Gradient::from(vec![GraphicColor::BLACK, GraphicColor::WHITE]));
+	effects.iter().for_each(|operation| graphic_types::stamp_effect(&mut gradient, graphic_types::Effect::new(operation)));
+	gradient
+}
+
+#[test]
+fn masked_radius_blurs_after_a_blend_if_blur_the_full_strength_content_alike_on_the_cpu_gpu_and_svg() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::adjustment::Adjustment;
+	use graphic_types::effects::EffectCapture;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	// A black square hidden by a Blend If, blurred by a ramp, then painted red, which paints within the blurred square as through a fill of none
+	let operations = [
+		blend_if_hiding_below_half(),
+		EffectOperation::Blur {
+			radius_mask: Graphic::from(black_to_white_gradient(&[])),
+			radius: 8.,
+			box_blur: false,
+			gamma: false,
+		},
+		EffectOperation::Adjustment(Adjustment::ColorOverlay {
+			color: GraphicColor::RED,
+			blend_mode: BlendMode::Normal,
+			opacity: 100.,
+		}),
+	];
+	let mut item = Item::new_from_element(Raster::new_cpu(Image::new(40, 40, GraphicColor::BLACK)))
+		.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(24.)) * DAffine2::from_scale(DVec2::splat(40.)));
+	operations.iter().for_each(|operation| stamp_effect(&mut item, Effect::new(operation)));
+
+	let size = UVec2::new(88, 88);
+	let Some(worst) = gpu_and_cpu_difference(item.clone(), size) else { return };
+	assert!(worst <= 3, "the CPU and GPU differ by up to {worst} levels");
+	let graphic = Graphic::RasterCPU(Box::new(item.clone()));
+	let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	assert_eq!(pixel(&gpu, size, 44, 44), [255, 0, 0, 255], "the GPU paints the hidden square red");
+
+	// SVG takes both of the blur's results from the GPU as maps, rather than starting a fresh filter from the faded content alone
+	let mut svg = SvgRender::new();
+	let export = RenderParams {
+		for_export: true,
+		..Default::default()
+	};
+	List::new_from_item(item).render_svg(&mut svg, &export);
+	assert!(!svg.svg_defs.contains("feGaussianBlur"), "{}", svg.svg_defs);
+	let map_of = |plane: usize| svg.effect_maps.iter().find(|map| map.capture == EffectCapture { index: 1, plane });
+	let (Some(full), Some(faded)) = (map_of(1), map_of(2)) else {
+		panic!("SVG takes no maps of the blur's results: {}", svg.svg_defs);
+	};
+
+	// The full-strength result covers the square the overlay paints within, and the faded one is empty, as on the GPU
+	let Some(executor) = executor() else { return };
+	let alpha_at_middle = |map: &rendering::deferred_image::EffectMap| {
+		let layout = map.layout(DAffine2::IDENTITY, size.as_dvec2(), 4096).expect("the map is in view");
+		let _turn = take_turn();
+		let texture = executor
+			.render_vello(layout.size, layout.document_to_pixels, &mut |scene| map.draw(scene, &layout))
+			.expect("the map renders");
+		let pixels = executor.read_texture_pixels(&texture).expect("the map reads back");
+		let texel = layout.document_to_pixels.transform_point2(DVec2::splat(44.)).floor().as_uvec2();
+		pixels[((texel.y * layout.size.x + texel.x) * 4 + 3) as usize]
+	};
+	assert_eq!(alpha_at_middle(full), 255, "the full-strength result covers the middle");
+	assert_eq!(alpha_at_middle(faded), 0, "the faded result is empty there");
+}
+
+#[test]
+fn color_and_gradient_paints_fade_by_their_own_blend_ifs_on_the_gpu() {
+	use core_types::Color as GraphicColor;
+	use core_types::list::{ATTR_APPEARANCE, Item};
+	use graphic_types::{Appearance, Coverage, Effect, Graphic, Vector, stamp_effect};
+	use rendering::{Render, RenderParams};
+	use vello_gpu::kurbo::Shape;
+
+	// A square over white filled with black, which the Blend If hides, and with a ramp, which it hides up to its middle gray
+	let mut black = Item::new_from_element(GraphicColor::BLACK);
+	stamp_effect(&mut black, Effect::new(&blend_if_hiding_below_half()));
+	let filled_square = |paint: Graphic| {
+		let mut square = Vector::item_from_bezpath(&Rect::new(8., 8., 56., 56.).to_path(0.01));
+		square.set_attribute(ATTR_APPEARANCE, Appearance::new_single(Coverage::new_fill(), paint));
+		Graphic::Vector(Box::new(square))
+	};
+	let size = UVec2::new(64, 64);
+	let render_over_white = |paint: Graphic| {
+		let square = filled_square(paint);
+		render(size, |scene| {
+			scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &Rect::new(0., 0., 64., 64.));
+			square.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default());
+		})
+	};
+
+	let Some(hidden) = render_over_white(Graphic::Color(black)) else { return };
+	assert_eq!(pixel(&hidden, size, 32, 32), [255, 255, 255, 255], "the black fill is hidden");
+
+	// The ramp runs across the square, where its dark end shows without the Blend If
+	let across_square = DAffine2::from_translation(glam::DVec2::new(8., 0.)) * DAffine2::from_scale(glam::DVec2::splat(48.));
+	let ramp = |effects: &[graphic_types::EffectOperation]| Graphic::from(black_to_white_gradient(effects).with_attribute(core_types::ATTR_TRANSFORM, across_square));
+	let (Some(shown), Some(faded)) = (render_over_white(ramp(&[])), render_over_white(ramp(&[blend_if_hiding_below_half()]))) else {
+		return;
+	};
+	assert!(pixel(&shown, size, 12, 32)[0] <= 32, "without the Blend If, the dark end shows: {:?}", pixel(&shown, size, 12, 32));
+	assert_eq!(pixel(&faded, size, 12, 32), [255, 255, 255, 255], "the dark end of the ramp is hidden");
+	let light_end = pixel(&faded, size, 52, 32);
+	assert!(light_end[0] >= 200 && light_end[3] == 255, "the light end shows: {light_end:?}");
+}
+
+#[test]
+fn effect_paints_and_maps_fade_by_their_own_blend_ifs_on_the_cpu_like_on_the_gpu() {
+	use core_types::Color as GraphicColor;
+	use core_types::list::Item;
+	use graphic_types::vector_types::GradientSpread;
+	use graphic_types::{Effect, EffectOperation, Graphic, MaskMode, stamp_effect};
+
+	// A dark gray hidden by the Blend If, and a ramp hidden up to its middle gray
+	let mut hidden_gray = Item::new_from_element(GraphicColor::from_gamma_srgb_channels(0.3, 0.3, 0.3, 1.));
+	stamp_effect(&mut hidden_gray, Effect::new(&blend_if_hiding_below_half()));
+	let hidden_gray = Graphic::from(hidden_gray);
+	let ramp = Graphic::from(black_to_white_gradient(&[blend_if_hiding_below_half()]));
+	// Paints and maps that don't follow the content lie where they're placed, so this ramp is placed across it
+	let on_content = DAffine2::from_translation(glam::DVec2::splat(55.)) * DAffine2::from_scale(glam::DVec2::splat(50.));
+	let placed_ramp = Graphic::from(black_to_white_gradient(&[blend_if_hiding_below_half()]).with_attribute(core_types::ATTR_TRANSFORM, on_content));
+
+	let mask = |mask: Graphic, mode: MaskMode| EffectOperation::Mask {
+		mask,
+		mode,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	};
+	// The map moves the content across and down by its luminance
+	let displace = |map: Graphic| x_and_y_displacement((map.clone(), 25.6), (map, 12.8), GradientSpread::Repeat);
+	let cases = [
+		("color mask", mask(hidden_gray.clone(), MaskMode::Alpha)),
+		("gradient mask", mask(ramp, MaskMode::Alpha)),
+		(
+			"gradient paint overlay",
+			EffectOperation::PaintOverlay {
+				paint: placed_ramp.clone(),
+				blend_mode: BlendMode::Normal,
+				opacity: 100.,
+			},
+		),
+		("color displacement map", displace(hidden_gray)),
+		("gradient displacement map", displace(placed_ramp)),
+	];
+
+	let size = UVec2::new(160, 160);
+	for (name, operation) in cases {
+		let Some(worst) = gpu_and_cpu_difference(checkered_raster(&[operation]), size) else { return };
+		assert!(worst <= 3, "the {name} differs between the CPU and GPU by up to {worst} levels");
+	}
+}
+
+#[test]
+fn endless_layers_given_edges_by_a_mask_read_nothing_beneath_them_on_the_gpu_or_in_svg() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::adjustment::Adjustment;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::generator::Generator;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::vector_types::gradient::Gradient;
+	use graphic_types::{Effect, EffectOperation, Graphic, MaskMode, stamp_effect};
+	use rendering::{Render, RenderParams, SvgRender};
+
+	// A red color, a red ramp, and noise masked to a square over opaque black, with a Blend If hiding them over grays darker than half
+	let square = Item::new_from_element(Raster::new_cpu(Image::new(1, 1, GraphicColor::WHITE)))
+		.with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(16.)) * DAffine2::from_scale(DVec2::splat(32.)));
+	let mask = EffectOperation::Mask {
+		mask: Graphic::from(square),
+		mode: MaskMode::Alpha,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	};
+	let mut ranges = BlendIfRanges::default();
+	(ranges.underlying.gray.falloff_start, ranges.underlying.gray.range_start) = (50., 50.);
+	let over_black = |operations: &[EffectOperation]| {
+		let mut color = Item::new_from_element(GraphicColor::RED);
+		let mut ramp = Item::new_from_element(Gradient::from(vec![GraphicColor::RED, GraphicColor::RED]));
+		let mut generator = Item::new_from_element(Generator::Noise);
+		for operation in operations {
+			stamp_effect(&mut color, Effect::new(operation));
+			stamp_effect(&mut ramp, Effect::new(operation));
+			stamp_effect(&mut generator, Effect::new(operation));
+		}
+		[("color", Graphic::from(color)), ("gradient", Graphic::from(ramp)), ("generator", Graphic::from(generator))].map(|(name, layer)| {
+			let black = Item::new_from_element(Raster::new_cpu(Image::new(1, 1, GraphicColor::BLACK))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(64.)));
+			let mut list = List::new_from_element(Graphic::from(black));
+			list.push(Item::new_from_element(layer));
+			(name, list)
+		})
+	};
+
+	// SVG draws the noise as an image of the area in view
+	let export = RenderParams {
+		for_export: true,
+		view: Some(core_types::transform::Footprint {
+			resolution: UVec2::splat(64),
+			..Default::default()
+		}),
+		..Default::default()
+	};
+
+	// Without bounds of its own, the content reads nothing beneath it in SVG's filters, nor in the image the GPU renders of it where no SVG filter carries out its effects
+	let blend_if = EffectOperation::BlendIf(Box::new(ranges));
+	let desaturate = EffectOperation::Adjustment(Adjustment::Vibrance { vibrance: 0., saturation: -100. });
+	for (name, list) in over_black(&[mask.clone(), blend_if.clone()]) {
+		let mut svg = SvgRender::new();
+		list.render_svg(&mut svg, &export);
+		assert!(!svg.svg_defs.contains("blend-if-mask-"), "SVG fades the {name} by what lies beneath: {}", svg.svg_defs);
+	}
+	for (name, list) in over_black(&[mask.clone(), blend_if.clone(), desaturate]) {
+		let mut svg = SvgRender::new();
+		list.render_svg(&mut svg, &export);
+		let [deferred] = &svg.deferred_images[..] else {
+			panic!("the {name} isn't deferred: {}", svg.svg_defs);
+		};
+		assert!(
+			deferred.mask.is_none() && !svg.svg_defs.contains("blend-if-mask-"),
+			"SVG fades the {name}'s image by what lies beneath: {}",
+			svg.svg_defs
+		);
+	}
+
+	// So nothing hides the red layers, as on the GPU
+	let size = UVec2::new(64, 64);
+	let [color, gradient, _] = over_black(&[mask, blend_if]);
+	for (name, list) in [color, gradient] {
+		let Some(pixels) = render(size, |scene| list.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		assert_eq!(pixel(&pixels, size, 32, 32), [255, 0, 0, 255], "the GPU shows the masked {name}");
+		assert_eq!(pixel(&pixels, size, 8, 8), [0, 0, 0, 255], "the GPU masks the {name}");
+	}
+}
+
+#[test]
+fn endless_layers_fade_by_blend_ifs_reading_each_effect_run_as_the_runs_before_it_leave_them_on_the_gpu_like_on_the_cpu() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_TRANSFORM, Color as GraphicColor};
+	use glam::DVec2;
+	use graphic_types::adjustment::Adjustment;
+	use graphic_types::raster_types::{Image, Raster};
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams, RenderSvgSegmentList, SvgRender};
+
+	// White, or a ramp from black to white, painted blue and then scaled up, where a Blend If hiding grays below half reads the blue and hides it
+	let blue = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+		color: GraphicColor::BLUE,
+		blend_mode: BlendMode::Normal,
+		opacity: 100.,
+	});
+
+	// Each row is stamped while the item is scaled from its `placement` by the row's scale, so the ramp lies across the render
+	fn stamped<T>(mut item: Item<T>, placement: DAffine2, rows: &[(&EffectOperation, f64)]) -> Item<T> {
+		for (operation, scale) in rows {
+			item.set_attribute(ATTR_TRANSFORM, placement * DAffine2::from_scale(DVec2::splat(*scale)));
+			stamp_effect(&mut item, Effect::new(operation));
+		}
+		item
+	}
+	let blend_if = blend_if_hiding_below_half();
+	let layers = |scale: f64| {
+		let rows = [(&blue, 1.), (&blend_if, scale)];
+		let across = DAffine2::from_scale(DVec2::splat(32.));
+		[
+			("color", Graphic::from(stamped(Item::new_from_element(GraphicColor::WHITE), across, &rows))),
+			("gradient", Graphic::from(stamped(black_to_white_gradient(&[]), across, &rows))),
+		]
+	};
+
+	// SVG carries out the scaled layers' effects in filters over the area in view, rather than on their paints
+	let in_view = RenderParams {
+		view: Some(core_types::transform::Footprint {
+			resolution: UVec2::splat(32),
+			..Default::default()
+		}),
+		..Default::default()
+	};
+	for (name, scaled) in layers(2.) {
+		let mut svg = SvgRender::new();
+		List::new_from_element(scaled).render_svg(&mut svg, &in_view);
+		assert!(
+			svg.svg_defs.contains(r#"<filter id="effects-"#),
+			"SVG draws the scaled {name} without filters: {}",
+			svg.svg.to_svg_string()
+		);
+	}
+
+	// Over red, the scaled layers are hidden, while in one run the Blend If reads the content beneath the overlay, which paints over what it hides
+	let size = UVec2::new(32, 32);
+	let render_over_red = |layer: &Graphic| {
+		let red = Item::new_from_element(Raster::new_cpu(Image::new(1, 1, GraphicColor::RED))).with_attribute(ATTR_TRANSFORM, DAffine2::from_scale(DVec2::splat(32.)));
+		let mut list = List::new_from_element(Graphic::from(red));
+		list.push(Item::new_from_element(layer.clone()));
+		render(size, |scene| list.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default()))
+	};
+	for ((name, scaled), (_, unscaled)) in layers(2.).into_iter().zip(layers(1.)) {
+		let (Some(scaled_pixels), Some(unscaled_pixels)) = (render_over_red(&scaled), render_over_red(&unscaled)) else {
+			return;
+		};
+		assert_eq!(pixel(&scaled_pixels, size, 16, 16), [255, 0, 0, 255], "the scaled {name} is hidden");
+		assert_eq!(pixel(&unscaled_pixels, size, 16, 16), [0, 0, 255, 255], "the {name} in one run is painted blue");
+	}
+
+	// As a mask, it hides everything, and as a paint overlay's paint, it paints nothing, which the CPU reads alike
+	let [(_, color), (_, gradient)] = layers(2.);
+	let mask = |mask: Graphic| EffectOperation::Mask {
+		mask,
+		mode: graphic_types::MaskMode::Alpha,
+		density: 100.,
+		feather: 0.,
+		invert: false,
+	};
+	let cases = [
+		("color mask", mask(color), 0),
+		("gradient mask", mask(gradient.clone()), 0),
+		(
+			"gradient paint overlay",
+			EffectOperation::PaintOverlay {
+				paint: gradient,
+				blend_mode: BlendMode::Normal,
+				opacity: 100.,
+			},
+			255,
+		),
+	];
+	let size = UVec2::new(160, 160);
+	for (name, operation, alpha) in cases {
+		let raster = checkered_raster(&[operation]);
+		let Some(worst) = gpu_and_cpu_difference(raster.clone(), size) else { return };
+		assert!(worst <= 3, "the {name} differs between the CPU and GPU by up to {worst} levels");
+
+		let graphic = Graphic::RasterCPU(Box::new(raster));
+		let Some(pixels) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		let [_, _, blue, shown] = pixel(&pixels, size, 80, 80);
+		assert!(shown == alpha && blue < 255, "the {name} paints blue or doesn't hide: {:?}", pixel(&pixels, size, 80, 80));
+	}
+
+	// At half fill, half of the overlay paints over the faded white, and the next run's softer Blend If reads that mix, which shows about a third of it
+	let mut soft = graphic_types::blend_if::BlendIfRanges::default();
+	soft.content.gray = blend_range([63.75, 191.25, 255., 255.]);
+	let half_blue = EffectOperation::Adjustment(Adjustment::ColorOverlay {
+		color: GraphicColor::BLUE,
+		blend_mode: BlendMode::Normal,
+		opacity: 50.,
+	});
+	let rows = [(&half_blue, 1.), (&EffectOperation::BlendIf(Box::new(soft)), 2.)];
+	let half_filled = stamped(Item::new_from_element(GraphicColor::WHITE), DAffine2::IDENTITY, &rows).with_attribute(core_types::ATTR_OPACITY_FILL, 0.5);
+	let Some(worst) = gpu_and_cpu_difference(checkered_raster(&[mask(Graphic::from(half_filled))]), size) else {
+		return;
+	};
+	assert!(worst <= 3, "the half-filled color mask differs between the CPU and GPU by up to {worst} levels");
+}
+
+/// A raster of `size` texels placed a texel to each of the render's pixels from `corner`, each of the straight 8-bit color `level` gives at its column and row.
+fn leveled_image(corner: UVec2, size: UVec2, level: impl Fn(u32, u32) -> [u8; 4]) -> core_types::list::Item<graphic_types::raster_types::Raster<graphic_types::raster_types::CPU>> {
+	use core_types::color::SRGBA8;
+	use graphic_types::raster_types::{Image, Raster};
+
+	let data = (0..size.x * size.y)
+		.map(|index| {
+			let [red, green, blue, alpha] = level(index % size.x, index / size.x);
+			core_types::Color::from(SRGBA8::new(red, green, blue, alpha))
+		})
+		.collect();
+	let placement = DAffine2::from_translation(corner.as_dvec2()) * DAffine2::from_scale(size.as_dvec2());
+	core_types::list::Item::new_from_element(Raster::new_cpu(Image { width: size.x, height: size.y, data })).with_attribute(core_types::ATTR_TRANSFORM, placement)
+}
+
+/// The premultiplied gamma-encoded channels of a straight 8-bit color, from 0 to 1.
+fn premultiplied_gamma([red, green, blue, alpha]: [u8; 4]) -> [f32; 4] {
+	let alpha = alpha as f32 / 255.;
+	[red, green, blue]
+		.map(|channel| channel as f32 / 255. * alpha)
+		.into_iter()
+		.chain([alpha])
+		.collect::<Vec<_>>()
+		.try_into()
+		.unwrap()
+}
+
+/// What lies beneath layers blending by the modes Vello's layers lack: red rising across and green rising down over a constant blue, opaque in the top half and fading across the bottom half to a quarter.
+fn blend_backdrop_level(x: u32, y: u32) -> [u8; 4] {
+	let alpha = if y < 48 { 255 } else { 255 - x * 191 / 95 };
+	[(x * 255 / 95) as u8, (y * 255 / 95) as u8, 140, alpha as u8]
+}
+
+/// The layer blending onto it, 80 texels across from the corner at 8: red falling down, green rising across, and blue rising across both, with a band of half alpha.
+fn blend_content_level(x: u32, y: u32) -> [u8; 4] {
+	let alpha = if (50..62).contains(&y) { 128 } else { 255 };
+	[(230 - 2 * y) as u8, (20 + 2 * x) as u8, ((x + 2 * y) * 255 / 237) as u8, alpha]
+}
+
+/// Whether a blend is ill-conditioned for the colors, where it stretches the rounding of what lies beneath far: on or near Hard Mix's steep ramp,
+/// where a burn or dodge (Vivid Light's too) is by a paint dark or light enough to stretch each level more than fourfold, and near a tie of luma for Darker or Lighter Color.
+fn blend_ill_conditioned(blend_mode: BlendMode, content: [f32; 4], backdrop: [f32; 4], fill: f32) -> bool {
+	let straight = |pixel: [f32; 4]| [0, 1, 2].map(|channel| if pixel[3] > 0. { pixel[channel] / pixel[3] } else { 0. });
+	let (source, beneath) = (straight(content), straight(backdrop));
+	let luma = |color: [f32; 3]| 0.3 * color[0] + 0.59 * color[1] + 0.11 * color[2];
+	let strength = if blend_mode.fill_moves_layer_toward_neutral() { fill } else { 1. };
+	let steepness = 255. * strength / 256.;
+
+	match blend_mode {
+		BlendMode::HardMix => (0..3).any(|channel| (-0.01..1. - steepness + 0.01).contains(&(beneath[channel] - steepness * (1. - source[channel])))),
+		BlendMode::VividLight => source.iter().any(|&channel| (2. * (0.5 + strength * (channel - 0.5)) - 1.).abs() > 0.75),
+		BlendMode::ColorDodge => source.iter().any(|&channel| strength * channel > 0.75),
+		BlendMode::ColorBurn => source.iter().any(|&channel| 1. - strength * (1. - channel) < 0.25),
+		BlendMode::DarkerColor | BlendMode::LighterColor => (luma(source) - luma(beneath)).abs() < 2. / 255.,
+		_ => false,
+	}
+}
+
+/// The reference formula, for PSD interop, for one opaque channel of a layer in a mode Vello's layers lack, or in Color Dodge or Color Burn, with its fill, over an opaque backdrop channel.
+fn reference_blend(blend_mode: BlendMode, backdrop: f32, source: f32, fill: f32) -> f32 {
+	let color_burn = |backdrop: f32, source: f32| {
+		if backdrop >= 1. {
+			1.
+		} else if source <= 0. {
+			0.
+		} else {
+			1. - ((1. - backdrop) / source).min(1.)
+		}
+	};
+	let color_dodge = |backdrop: f32, source: f32| {
+		if backdrop <= 0. {
+			0.
+		} else if source >= 1. {
+			1.
+		} else {
+			(backdrop / (1. - source)).min(1.)
+		}
+	};
+	let mix = |blended: f32| backdrop + (blended.clamp(0., 1.) - backdrop) * fill;
+
+	match blend_mode {
+		BlendMode::ColorDodge => color_dodge(backdrop, fill * source),
+		BlendMode::ColorBurn => color_burn(backdrop, 1. - fill * (1. - source)),
+		BlendMode::LinearBurn => (backdrop + (1. - fill * (1. - source)) - 1.).clamp(0., 1.),
+		BlendMode::LinearDodge => (backdrop + fill * source).clamp(0., 1.),
+		BlendMode::VividLight => {
+			let source = 0.5 + fill * (source - 0.5);
+			if source <= 0.5 {
+				color_burn(backdrop, 2. * source)
+			} else {
+				color_dodge(backdrop, 2. * source - 1.)
+			}
+		}
+		BlendMode::LinearLight => (backdrop + 2. * (0.5 + fill * (source - 0.5)) - 1.).clamp(0., 1.),
+		BlendMode::HardMix => {
+			let steepness = 255. * fill / 256.;
+			((backdrop - steepness * (1. - source)) / (1. - steepness)).clamp(0., 1.)
+		}
+		BlendMode::PinLight => mix(if source <= 0.5 { backdrop.min(2. * source) } else { backdrop.max(2. * source - 1.) }),
+		BlendMode::Subtract => mix(backdrop - source),
+		BlendMode::Divide => mix(if backdrop <= 0. {
+			0.
+		} else if source <= 0. {
+			1.
+		} else {
+			backdrop / source
+		}),
+		_ => panic!("{blend_mode} picks whole colors or blends natively"),
+	}
+}
+
+#[test]
+fn layers_in_modes_vello_lacks_blend_onto_partly_covering_backdrops_as_on_the_cpu_and_by_the_reference_formulas() {
+	use core_types::list::List;
+	use core_types::{ATTR_BLEND_MODE, ATTR_OPACITY, ATTR_OPACITY_FILL};
+	use graphic_types::Graphic;
+	use raster_kernels::layer_blending::blend_layer_pixel;
+	use rendering::{Render, RenderParams};
+
+	let size = UVec2::splat(96);
+	let (corner, content_size) = (UVec2::splat(8), UVec2::splat(80));
+	let modes = BlendMode::list().into_iter().flatten().copied().filter(BlendMode::reads_backdrop);
+
+	for blend_mode in modes.chain([BlendMode::ColorDodge, BlendMode::ColorBurn]) {
+		for (fill, opacity) in [(1., 1.), (0.5, 1.), (0.7, 0.6)] {
+			let content = leveled_image(corner, content_size, blend_content_level)
+				.with_attribute(ATTR_BLEND_MODE, blend_mode)
+				.with_attribute(ATTR_OPACITY_FILL, fill as f64)
+				.with_attribute(ATTR_OPACITY, opacity as f64);
+			let mut list = List::new_from_item(leveled_image(UVec2::ZERO, size, blend_backdrop_level));
+			list.push(content);
+			let graphic = Graphic::RasterCPUList(list);
+			let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+				return;
+			};
+
+			let (mut worst, mut worst_at) = (0., UVec2::ZERO);
+			for y in 0..size.y {
+				for x in 0..size.x {
+					let backdrop = premultiplied_gamma(blend_backdrop_level(x, y));
+					let inside = (corner.x..corner.x + content_size.x).contains(&x) && (corner.y..corner.y + content_size.y).contains(&y);
+					let content = if inside { premultiplied_gamma(blend_content_level(x - corner.x, y - corner.y)) } else { [0.; 4] };
+					if blend_ill_conditioned(blend_mode, content, backdrop, fill) {
+						continue;
+					}
+
+					// The CPU blends the content by its fill, then its opacity mixes from what lies beneath to that
+					let blended = blend_layer_pixel(content, backdrop, blend_mode, fill);
+					let gpu = premultiplied_gamma(pixel(&gpu, size, x, y));
+					for channel in 0..4 {
+						let cpu = backdrop[channel] + (blended[channel] - backdrop[channel]) * opacity;
+						let difference = (cpu - gpu[channel]).abs() * 255.;
+						if difference > worst {
+							(worst, worst_at) = (difference, UVec2::new(x, y));
+						}
+					}
+				}
+			}
+			assert!(
+				worst <= 3.,
+				"{blend_mode} at fill {fill} and opacity {opacity} differs from the CPU by up to {worst} levels at {worst_at}"
+			);
+
+			// Over the opaque top half, the opaque layer takes the reference formula
+			if opacity < 1. || matches!(blend_mode, BlendMode::DarkerColor | BlendMode::LighterColor) {
+				continue;
+			}
+			for (x, y) in [(20, 12), (50, 30), (80, 44), (14, 40)] {
+				let backdrop = premultiplied_gamma(blend_backdrop_level(x, y));
+				let content = premultiplied_gamma(blend_content_level(x - corner.x, y - corner.y));
+				if blend_ill_conditioned(blend_mode, content, backdrop, fill) {
+					continue;
+				}
+				let gpu = premultiplied_gamma(pixel(&gpu, size, x, y));
+				for channel in 0..3 {
+					let expected = reference_blend(blend_mode, backdrop[channel], content[channel], fill);
+					assert!(
+						(expected - gpu[channel]).abs() * 255. <= 3.,
+						"{blend_mode} at fill {fill} gives {gpu:?} at ({x}, {y}) rather than {expected} in channel {channel}"
+					);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn darker_and_lighter_color_layers_pick_whole_colors_by_luma_on_the_gpu() {
+	use core_types::ATTR_BLEND_MODE;
+	use core_types::list::List;
+	use graphic_types::Graphic;
+	use rendering::{Render, RenderParams};
+
+	// Blue's luma (0.11) is below the gray's (0.3), though its mean channel (a third) is above it
+	let size = UVec2::splat(32);
+	let gray = |_: u32, _: u32| [77, 77, 77, 255];
+	let blue = |_: u32, _: u32| [0, 0, 255, 255];
+	for (blend_mode, expected) in [(BlendMode::DarkerColor, [0, 0, 255, 255]), (BlendMode::LighterColor, [77, 77, 77, 255])] {
+		let mut list = List::new_from_item(leveled_image(UVec2::ZERO, size, blue));
+		list.push(leveled_image(UVec2::splat(8), UVec2::splat(16), gray).with_attribute(ATTR_BLEND_MODE, blend_mode));
+		let graphic = Graphic::RasterCPUList(list);
+		let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+			return;
+		};
+		let picked = pixel(&gpu, size, 16, 16);
+		assert!(picked.iter().zip(expected).all(|(gpu, expected)| gpu.abs_diff(expected) <= 1), "{blend_mode} picks {picked:?}");
+	}
+}
+
+#[test]
+fn effect_pieces_beneath_the_content_blend_by_their_own_modes_unmoved_by_its_fill() {
+	use core_types::Color as GraphicColor;
+	use glam::DVec2;
+	use graphic_types::EffectOperation;
+	use raster_kernels::layer_blending::blend_layer_pixel;
+
+	let size = UVec2::new(128, 128);
+	let (backdrop, content, shadow, glow) = ([153, 128, 102], [204, 153, 77], [179, 77, 230], [102, 51, 128]);
+	let levels = |color: [u8; 3]| color.map(|level| level as f32 / 255.);
+	let piece_color = |color: [u8; 3]| GraphicColor::from_gamma_srgb_channels(levels(color)[0], levels(color)[1], levels(color)[2], 1.);
+	let shadow_in = |mode: BlendMode| {
+		let mut operation = drop_shadow(piece_color(shadow), DVec2::splat(10.), 0., 0.);
+		if let EffectOperation::DropShadow { blend_mode, .. } = &mut operation {
+			*blend_mode = mode;
+		}
+		operation
+	};
+	let dodging_glow = EffectOperation::OuterGlow {
+		color: piece_color(glow).into(),
+		blend_mode: BlendMode::ColorDodge,
+		technique: Default::default(),
+		spread: 100.,
+		size: 5.,
+		range: 50.,
+		contour: Default::default(),
+		noise: 0.,
+		jitter: 0.,
+		seed: 0,
+	};
+
+	// Each piece, outside the content, and the content, over a piece it knocks out, at a fill moving only the content toward neutral
+	let cases = [
+		("a Linear Burn shadow under normal content", shadow_in(BlendMode::LinearBurn), shadow, (85, 85), BlendMode::Normal, 1.),
+		(
+			"a normal shadow under Linear Burn content at half fill",
+			shadow_in(BlendMode::Normal),
+			shadow,
+			(85, 85),
+			BlendMode::LinearBurn,
+			0.5,
+		),
+		("a Color Dodge glow under Color Dodge content at half fill", dodging_glow, glow, (82, 55), BlendMode::ColorDodge, 0.5),
+		(
+			"a Linear Burn shadow under Linear Burn content at half fill",
+			shadow_in(BlendMode::LinearBurn),
+			shadow,
+			(85, 85),
+			BlendMode::LinearBurn,
+			0.5,
+		),
+	];
+	for (case, piece, piece_level, piece_at, content_mode, fill) in cases {
+		let piece_mode = match &piece {
+			EffectOperation::DropShadow { blend_mode, .. } | EffectOperation::OuterGlow { blend_mode, .. } => *blend_mode,
+			_ => unreachable!(),
+		};
+		let [red, green, blue] = backdrop;
+		let backdrop_color = Color::from_rgb8(red, green, blue);
+		let [red, green, blue] = content;
+		let Some(gpu) = render_square_over_backdrop(vec![piece], fill, 1., content_mode, Some(backdrop_color), Color::from_rgb8(red, green, blue), 30., 80., size) else {
+			return;
+		};
+
+		// The reference formula, which the CPU blends by, for an opaque layer at a fill over the opaque backdrop
+		let opaque = |color: [f32; 3]| [color[0], color[1], color[2], 1.];
+		for (blend_mode, source, fill, (x, y)) in [(piece_mode, levels(piece_level), 1., piece_at), (content_mode, levels(content), fill, (50, 50))] {
+			let expected = match blend_mode {
+				BlendMode::Normal => source,
+				_ => [0, 1, 2].map(|channel| reference_blend(blend_mode, levels(backdrop)[channel], source[channel], fill)),
+			};
+			let cpu = blend_layer_pixel(opaque(source), opaque(levels(backdrop)), blend_mode, fill);
+			let gpu = premultiplied_gamma(pixel(&gpu, size, x, y));
+			for channel in 0..3 {
+				assert!(
+					(cpu[channel] - expected[channel]).abs() * 255. <= 0.5,
+					"{case}: the CPU gives {cpu:?} at ({x}, {y}) rather than {expected:?}"
+				);
+				assert!(
+					(gpu[channel] - expected[channel]).abs() * 255. <= 3.,
+					"{case}: the GPU gives {gpu:?} at ({x}, {y}) rather than {expected:?}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn color_dodge_and_burn_layers_blend_natively_over_a_shadow_beneath_them_not_knocked_out() {
+	use core_types::Color as GraphicColor;
+	use glam::DVec2;
+	use graphic_types::EffectOperation;
+	use graphic_types::effect_layers::EffectLayers;
+	use graphic_types::effects::{EffectCapture, Effects};
+	use raster_kernels::layer_blending::blend_pixel;
+
+	let size = UVec2::new(128, 128);
+	let (backdrop, content, shadow, fill) = ([153, 128, 102], [102, 179, 77], [51, 77, 128], 0.5);
+	let levels = |color: [u8; 3]| color.map(|level| level as f32 / 255.);
+	let mut shadow_not_knocked_out = drop_shadow(
+		GraphicColor::from_gamma_srgb_channels(levels(shadow)[0], levels(shadow)[1], levels(shadow)[2], 1.),
+		DVec2::splat(10.),
+		0.,
+		0.,
+	);
+	if let EffectOperation::DropShadow { knockout, .. } = &mut shadow_not_knocked_out {
+		*knockout = false;
+	}
+
+	for blend_mode in [BlendMode::ColorDodge, BlendMode::ColorBurn] {
+		// What lies beneath the item leaves out the shadow the content blends onto, so the layer blends natively, faded by its fill
+		let layers = EffectLayers::plan(&Effects::from_operations([shadow_not_knocked_out.clone()]), blend_mode, fill, true);
+		assert!(!layers.content_reads_backdrop(fill) && layers.layer_of(EffectCapture { index: 0, plane: 0 }).is_some(), "{blend_mode}");
+
+		let [red, green, blue] = backdrop;
+		let backdrop_color = Color::from_rgb8(red, green, blue);
+		let [red, green, blue] = content;
+		let Some(gpu) = render_square_over_backdrop(
+			vec![shadow_not_knocked_out.clone()],
+			fill,
+			1.,
+			blend_mode,
+			Some(backdrop_color),
+			Color::from_rgb8(red, green, blue),
+			30.,
+			80.,
+			size,
+		) else {
+			return;
+		};
+
+		// Over the shadow, and past it over what lies beneath the item, the content faded by its fill blends natively, as the CPU blends it
+		let opaque = |color: [f32; 3]| [color[0], color[1], color[2], 1.];
+		let faded = [levels(content)[0] * fill, levels(content)[1] * fill, levels(content)[2] * fill, fill];
+		for (beneath, (x, y)) in [(levels(shadow), (60, 60)), (levels(backdrop), (35, 35))] {
+			let expected = blend_pixel(faded, opaque(beneath), blend_mode);
+			let gpu = premultiplied_gamma(pixel(&gpu, size, x, y));
+			for channel in 0..3 {
+				assert!(
+					(gpu[channel] - expected[channel]).abs() * 255. <= 3.,
+					"{blend_mode} gives {gpu:?} at ({x}, {y}) rather than {expected:?}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn color_dodge_layers_blending_natively_fade_by_their_fill_in_their_first_effect_run() {
+	use core_types::list::List;
+	use core_types::{ATTR_BLEND_MODE, ATTR_OPACITY_FILL, ATTR_TRANSFORM};
+	use glam::DVec2;
+	use graphic_types::adjustment::Adjustment;
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use rendering::{Render, RenderParams};
+
+	// Opaque 0.4 gray in Color Dodge at half fill, made opaque, then scaled, then casting a normal shadow it doesn't knock out, over opaque 0.3 gray
+	let size = UVec2::splat(128);
+	let mut content = leveled_image(UVec2::splat(20), UVec2::splat(40), |_, _| [102, 102, 102, 255])
+		.with_attribute(ATTR_BLEND_MODE, BlendMode::ColorDodge)
+		.with_attribute(ATTR_OPACITY_FILL, 0.5);
+	stamp_effect(&mut content, Effect::new(&EffectOperation::Adjustment(Adjustment::MakeOpaque { strength: 100. })));
+	content.set_attribute(ATTR_TRANSFORM, DAffine2::from_translation(DVec2::splat(20.)) * DAffine2::from_scale(DVec2::splat(60.)));
+	let mut shadow = drop_shadow(core_types::Color::from_gamma_srgb_channels(0.2, 0.2, 0.2, 1.), DVec2::splat(10.), 0., 0.);
+	if let EffectOperation::DropShadow { knockout, .. } = &mut shadow {
+		*knockout = false;
+	}
+	stamp_effect(&mut content, Effect::new(&shadow));
+	let mut list = List::new_from_item(leveled_image(UVec2::ZERO, size, |_, _| [77, 77, 77, 255]));
+	list.push(content);
+	let graphic = Graphic::RasterCPUList(list);
+	let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// As in SVG, the fill fades the content before Make Opaque restores its alpha, so past the shadow it dodges at full strength: 0.3 / (1 - 0.4)
+	let dodged = pixel(&gpu, size, 25, 25);
+	assert!(dodged[..3].iter().all(|&channel| channel.abs_diff(128) <= 3), "{dodged:?}");
+}
+
+#[test]
+fn layers_in_modes_vello_lacks_blend_only_onto_what_their_faded_group_drew() {
+	use core_types::list::{Item, List};
+	use core_types::{ATTR_BLEND_MODE, ATTR_OPACITY};
+	use graphic_types::Graphic;
+	use raster_kernels::layer_blending::blend_layer_pixel;
+	use rendering::{Render, RenderParams};
+
+	// White beneath a faded group of dark blue and a layer adding a gray over it, which over the white would add up to white
+	let size = UVec2::splat(48);
+	let white = |_: u32, _: u32| [255, 255, 255, 255];
+	let dark_blue = |_: u32, _: u32| [20, 30, 120, 255];
+	let gray = |_: u32, _: u32| [100, 100, 100, 255];
+	let mut inner = List::new_from_item(leveled_image(UVec2::splat(4), UVec2::splat(40), dark_blue));
+	inner.push(leveled_image(UVec2::splat(12), UVec2::splat(24), gray).with_attribute(ATTR_BLEND_MODE, BlendMode::LinearDodge));
+	let group = Item::new_from_element(Graphic::RasterCPUList(inner)).with_attribute(ATTR_OPACITY, 0.5_f64);
+	let mut list = List::new_from_item(Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(leveled_image(UVec2::ZERO, size, white)))));
+	list.push(group);
+	let graphic = Graphic::GraphicList(list);
+	let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// The layer adds onto the dark blue alone, and the group then fades over the white
+	let added = blend_layer_pixel(premultiplied_gamma(gray(0, 0)), premultiplied_gamma(dark_blue(0, 0)), BlendMode::LinearDodge, 1.);
+	let expected: Vec<f32> = (0..3).map(|channel| 1. + (added[channel] - 1.) * 0.5).collect();
+	let shown = premultiplied_gamma(pixel(&gpu, size, 24, 24));
+	for channel in 0..3 {
+		assert!((shown[channel] - expected[channel]).abs() * 255. <= 2., "{shown:?} rather than {expected:?}");
+	}
+
+	// A group in the mode adds all it draws onto what lies beneath it
+	let mut list = List::new_from_item(Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(leveled_image(UVec2::ZERO, size, dark_blue)))));
+	list.push(Item::new_from_element(Graphic::RasterCPUList(List::new_from_item(leveled_image(UVec2::splat(12), UVec2::splat(24), gray)))).with_attribute(ATTR_BLEND_MODE, BlendMode::LinearDodge));
+	let graphic = Graphic::GraphicList(list);
+	let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+	let shown = premultiplied_gamma(pixel(&gpu, size, 24, 24));
+	assert!((0..3).all(|channel| (shown[channel] - added[channel]).abs() * 255. <= 2.), "{shown:?} rather than {added:?}");
+}
+
+#[test]
+fn blend_ifs_fade_a_layer_once_it_blends_by_a_mode_vello_lacks() {
+	use core_types::ATTR_BLEND_MODE;
+	use core_types::list::List;
+	use graphic_types::blend_if::BlendIfRanges;
+	use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
+	use raster_kernels::layer_blending::blend_layer_pixel;
+	use rendering::{Render, RenderParams};
+
+	// Shown over grays from a quarter up, fully from a half, with columns of gray beneath from dark to light
+	let mut ranges = BlendIfRanges::default();
+	ranges.underlying.gray = blend_range([64., 128., 255., 255.]);
+	let size = UVec2::new(64, 16);
+	let columns = |x: u32, _: u32| {
+		let level = (x * 4) as u8;
+		[level, level, level, 255]
+	};
+	let orange = |_: u32, _: u32| [230, 140, 60, 255];
+	let mut content = leveled_image(UVec2::ZERO, size, orange).with_attribute(ATTR_BLEND_MODE, BlendMode::LinearBurn);
+	stamp_effect(&mut content, Effect::new(&EffectOperation::BlendIf(Box::new(ranges))));
+	let mut list = List::new_from_item(leveled_image(UVec2::ZERO, size, columns));
+	list.push(content);
+	let graphic = Graphic::RasterCPUList(list);
+	let Some(gpu) = render(size, |scene| graphic.render_to_vello(scene, DAffine2::IDENTITY, &RenderParams::default())) else {
+		return;
+	};
+
+	// Each column shows the blend as strongly as Blend If shows the gray beneath it
+	for x in 0..size.x {
+		let beneath = premultiplied_gamma(columns(x, 0));
+		let blended = blend_layer_pixel(premultiplied_gamma(orange(0, 0)), beneath, BlendMode::LinearBurn, 1.);
+		let weight = ranges.underlying.weight([beneath[0], beneath[1], beneath[2]].map(f64::from)) as f32;
+		let shown = premultiplied_gamma(pixel(&gpu, size, x, 8));
+		for channel in 0..3 {
+			let expected = beneath[channel] + (blended[channel] - beneath[channel]) * weight;
+			assert!((shown[channel] - expected).abs() * 255. <= 3., "column {x} shows {shown:?} rather than {expected} in channel {channel}");
+		}
+	}
 }

@@ -1,19 +1,23 @@
 //! What SVG can't express, which the GPU renders as images for an SVG to take, once the SVG is drawn.
 //! An effect whose coverage SVG filters can't work out, like the shadows and glows shaped for PSD interop, goes in its filter as a map of that coverage, while the content keeps its own markup.
-//! Content with an effect no filter can carry out at all is drawn as an image of it in place of its markup.
+//! Content with an effect no filter can carry out, and a backdrop whose copy in markup would nest, are drawn as images in place of markup.
 //! Placeholders stand in for each until it's resolved, leaving an SVG that never is short of those effects.
 
-use crate::renderer::{CanvasImage, Render, RenderOutputType, RenderParams, RenderSvgSegmentList, SvgRender, render_raster_cpu_image_svg};
+use crate::renderer::{CanvasImage, Render, RenderOutputType, RenderParams, RenderSvgSegmentList, SvgRender, format_transform_matrix, render_raster_cpu_image_svg};
 use crate::vello_scene_builder::{MAX_EFFECTS_AREA_PER_VIEWPORT_AREA, VelloSceneBuilder};
 use core_types::Color;
 use core_types::blending::BlendMode;
 use core_types::color::SRGBA8;
+use core_types::list::List;
 use core_types::math::quad::Quad;
 use core_types::transform::Footprint;
 use glam::{DAffine2, DVec2, UVec2};
 use graphic_types::Graphic;
 use graphic_types::effects::EffectCapture;
 use graphic_types::raster_types::{CPU, Raster};
+use kurbo::{Affine, BezPath};
+use std::sync::Arc;
+use vello_gpu::peniko::Fill;
 
 /// The most pixels across or down a map or image may have.
 pub const MAX_DEFERRED_IMAGE_PIXELS: u32 = 8192;
@@ -183,13 +187,12 @@ pub fn substitute_effect_map(svg: &mut String, placement: &EffectMapPlacement, m
 	svg.replace_range(span, &image);
 }
 
-/// One item of content an SVG draws as an image the GPU renders of it, since its effects hold one SVG filters can't carry out.
+/// Content an SVG draws as an image the GPU renders of it, since SVG can't carry it out as markup.
 #[derive(Clone)]
 pub struct DeferredImage {
 	/// Names the markers around the content's own markup in the SVG, which the image replaces.
 	pub id: u64,
-	/// The item with its effects, but without its opacity and blend mode, which the image takes instead.
-	pub content: Graphic,
+	pub content: DeferredContent,
 	pub render_params: RenderParams,
 	/// Maps the user space the markers sit in into the document.
 	pub user_to_document: DAffine2,
@@ -199,6 +202,69 @@ pub struct DeferredImage {
 	pub margin: f64,
 	pub opacity: f32,
 	pub blend_mode: BlendMode,
+	/// The reference for the mask fading the image by Blend If's ranges of what lies beneath, if any.
+	pub mask: Option<String>,
+}
+
+/// What the GPU renders an image of for an SVG.
+#[derive(Clone)]
+pub enum DeferredContent {
+	/// An item with effects SVG filters can't carry out, but without its opacity and blend mode, which the image takes instead.
+	Item(Graphic),
+	/// What lies beneath content reading its backdrop, drawn in order, for which the markers stand around no markup.
+	/// The outline of the backdrop root's `clip`, a path in the document filled by the nonzero rule, cuts it as it's drawn, as it cuts what a copy of it would hold.
+	Beneath { clip: Option<BezPath>, drawn: Vec<DrawnContent> },
+}
+
+/// Content an SVG draws, which the GPU draws again into images of what lies beneath content drawn after it.
+#[derive(Clone)]
+pub struct DrawnContent {
+	items: Arc<dyn DrawnItems>,
+	/// How many of the items are drawn, since content drawn among them lies over only those before it.
+	pub(crate) count: usize,
+	/// Maps the user space the items are drawn in into the document.
+	user_to_document: DAffine2,
+	render_params: RenderParams,
+}
+
+impl DrawnContent {
+	/// The `items` drawn in a user space that `user_to_document` maps into the document, none of them drawn yet.
+	pub(crate) fn new(items: Arc<dyn DrawnItems>, user_to_document: DAffine2, render_params: &RenderParams) -> Self {
+		Self {
+			items,
+			count: 0,
+			user_to_document,
+			render_params: render_params.clone(),
+		}
+	}
+}
+
+/// A list of graphical content, or one item of it, whose first items the GPU can draw.
+pub(crate) trait DrawnItems: Send + Sync {
+	/// Draws the first `count` items into a scene of the document, from the user space that `transform` maps into it.
+	fn draw_first(&self, count: usize, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams);
+}
+
+impl<T: Clone + Send + Sync + 'static> DrawnItems for List<T>
+where
+	List<T>: Render,
+{
+	fn draw_first(&self, count: usize, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
+		if count >= self.len() {
+			return self.render_to_vello(scene, transform, render_params);
+		}
+
+		let first: List<T> = (0..count).filter_map(|index| self.clone_item(index)).collect();
+		first.render_to_vello(scene, transform, render_params);
+	}
+}
+
+impl DrawnItems for Graphic {
+	fn draw_first(&self, count: usize, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {
+		if count > 0 {
+			self.render_to_vello(scene, transform, render_params);
+		}
+	}
 }
 
 /// How an SVG draws the image the GPU rendered of an item of deferred content.
@@ -212,6 +278,7 @@ pub struct DeferredImagePlacement {
 	pub user_to_document: DAffine2,
 	pub opacity: f32,
 	pub blend_mode: BlendMode,
+	pub mask: Option<String>,
 	/// Whether the image is drawn to a canvas rather than embedded in the SVG.
 	pub to_canvas: bool,
 	/// Screen pixels per document unit, which sizes an image drawn to a canvas.
@@ -225,9 +292,22 @@ pub struct DeferredImageLayout {
 	pub size: UVec2,
 }
 
+/// The starts of the markers around the markup standing in for an item of deferred content, which its ID and `-->` follow.
+pub(crate) const DEFERRED_IMAGE_OPENING: &str = "<!--deferred-image-";
+pub(crate) const DEFERRED_IMAGE_CLOSING: &str = "<!--/deferred-image-";
+
+/// The starts of the markers around a copy of that markup in a Blend If mask, which can't draw the canvas of its image, followed by its ID, a hyphen and the key color's hex (for the opening), and `-->`.
+pub(crate) const DEFERRED_COVER_OPENING: &str = "<!--deferred-cover-";
+pub(crate) const DEFERRED_COVER_CLOSING: &str = "<!--/deferred-cover-";
+
 /// The markers that open and close the markup standing in for the item of deferred content `id` names.
 pub(crate) fn image_markers(id: u64) -> (String, String) {
-	(format!("<!--deferred-image-{id}-->"), format!("<!--/deferred-image-{id}-->"))
+	(format!("{DEFERRED_IMAGE_OPENING}{id}-->"), format!("{DEFERRED_IMAGE_CLOSING}{id}-->"))
+}
+
+/// Whether the `markup` holds markers of markup standing in for an item of deferred content.
+pub(crate) fn holds_image_markers(markup: &str) -> bool {
+	markup.contains(DEFERRED_IMAGE_OPENING)
 }
 
 impl DeferredImage {
@@ -242,6 +322,7 @@ impl DeferredImage {
 				user_to_document: self.user_to_document,
 				opacity: self.opacity,
 				blend_mode: self.blend_mode,
+				mask: self.mask.clone(),
 				to_canvas: self.render_params.to_canvas(),
 				canvas_image_scale: self.render_params.canvas_image_scale,
 			},
@@ -252,8 +333,25 @@ impl DeferredImage {
 
 	/// Draws the content with its effects into a scene of the document, which the `layout` places in the image's pixels.
 	pub fn draw(&self, scene: &mut VelloSceneBuilder, layout: &DeferredImageLayout) {
-		self.content
-			.render_to_vello(scene, self.user_to_document, &image_render_params(&self.render_params, layout.document_to_pixels, layout.size));
+		let image_params = |render_params: &RenderParams| image_render_params(render_params, layout.document_to_pixels, layout.size);
+
+		match &self.content {
+			DeferredContent::Item(content) => content.render_to_vello(scene, self.user_to_document, &image_params(&self.render_params)),
+			DeferredContent::Beneath { clip, drawn } => {
+				// A clip rather than a layer, within which content reading what lies beneath it would find nothing
+				if let Some(clip) = clip {
+					scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
+				}
+
+				for drawn in drawn {
+					drawn.items.draw_first(drawn.count, scene, drawn.user_to_document, &image_params(&drawn.render_params));
+				}
+
+				if clip.is_some() {
+					scene.pop_layer();
+				}
+			}
+		}
 	}
 }
 
@@ -272,11 +370,41 @@ pub fn substitute_deferred_image(svg: &mut String, image_data: &mut Vec<(u64, Ca
 		canvas_image_scale: placement.canvas_image_scale,
 		..Default::default()
 	};
-	render_raster_cpu_image_svg(image, placement.transform, placement.opacity, placement.blend_mode, &mut render, &render_params);
+	let opacity = if placement.opacity < 1. { format!(r#" opacity="{}""#, placement.opacity) } else { String::new() };
+	let style = if placement.blend_mode != BlendMode::Normal {
+		format!(r#" style="{}""#, placement.blend_mode.render())
+	} else {
+		String::new()
+	};
 
-	let markup = render.svg.to_svg_string();
+	// A mask goes on a group taking the image's opacity and blend mode, which still blends with what lies beneath
+	let markup = match &placement.mask {
+		Some(mask) => {
+			render_raster_cpu_image_svg(image, placement.transform, 1., BlendMode::Normal, &mut render, &render_params);
+			format!(r#"<g mask="{mask}"{opacity}{style}>{}</g>"#, render.svg.to_svg_string())
+		}
+		None => {
+			render_raster_cpu_image_svg(image, placement.transform, placement.opacity, placement.blend_mode, &mut render, &render_params);
+			render.svg.to_svg_string()
+		}
+	};
 	while let Some(span) = marked_span(svg, &opening, &closing) {
 		svg.replace_range(span, &markup);
 	}
 	image_data.extend(render.image_data);
+
+	// A Blend If mask can't draw the canvas in its copy of what lies beneath, so a rectangle of the color its ranges show in full covers the image there
+	if placement.to_canvas {
+		let (opening, closing) = (format!("{DEFERRED_COVER_OPENING}{}-", placement.id), format!("{DEFERRED_COVER_CLOSING}{}-->", placement.id));
+		let transform = format_transform_matrix(placement.transform);
+		while let Some(start) = svg.find(&opening) {
+			let key_start = start + opening.len();
+			let Some(key_end) = svg[key_start..].find("-->").map(|offset| key_start + offset) else { break };
+			let Some(end) = svg[key_end..].find(&closing).map(|offset| key_end + offset + closing.len()) else {
+				break;
+			};
+			let cover = format!(r##"<rect width="1" height="1" transform="{transform}" fill="#{}"{opacity}{style} />"##, &svg[key_start..key_end]);
+			svg.replace_range(start..end, &cover);
+		}
+	}
 }
